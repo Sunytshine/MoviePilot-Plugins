@@ -17,7 +17,7 @@ from app.foundation.crypto import CryptoJsUtils, HashUtils
 from . import accounts, core, ui, checkin, retry, dian115, notification
 from fastapi import Body
 
-PRIVATE = Path('/config/custom-site-login/sources.json')
+LEGACY_PRIVATE = Path('/config/custom-site-login/sources.json')
 _LOCKS = {key: threading.Lock() for key in core.SITES}
 _ACCOUNT_LOCKS = {}
 _STATE_LOCK = threading.RLock()
@@ -26,9 +26,9 @@ _STATE_LOCK = threading.RLock()
 class CustomSiteLogin(_PluginBase):
     plugin_name = '自定义网站自动登录'
     plugin_desc = '集中管理自定义网站登录、每日奖励与分站点日志，支持 CookieCloud 和手动账号 Cookie。'
-    plugin_version = '1.7.8'
-    plugin_author = 'huaziqian'
-    author_url = 'https://github.com/huaziqian'
+    plugin_version = '1.7.9'
+    plugin_author = 'Sunytshine'
+    author_url = 'https://github.com/Sunytshine'
     plugin_icon = 'mdi-web-check'
     plugin_config_prefix = 'customsitelogin_'
     plugin_order = 99
@@ -37,6 +37,7 @@ class CustomSiteLogin(_PluginBase):
     def init_plugin(self, config=None):
         with _STATE_LOCK:
             self.stop_service()
+            self._migrate_private_storage()
             config = dict(config or {})
             mac_key = str(config.pop('mac_key', '') or '').strip()
             mac_password = config.pop('mac_password', '') or ''
@@ -153,8 +154,9 @@ class CustomSiteLogin(_PluginBase):
             self._uids = {}
             self._sehuatang_accounts = []
             self._sehuatang_accounts_error = ''
-            if PRIVATE.exists():
-                data = json.loads(PRIVATE.read_text())
+            private = self._private_path()
+            if private.exists():
+                data = json.loads(private.read_text())
                 self._uids = {
                     key: str((data.get('sites', {}).get(key) or {}).get('expected_uid'))
                     for key in core.SITES
@@ -236,7 +238,8 @@ class CustomSiteLogin(_PluginBase):
 
     def _source_specs(self, site_id):
         mode = 'manual' if site_id == 'sehuatang' else self._source_modes.get(site_id, 'mp')
-        data = json.loads(PRIVATE.read_text()) if PRIVATE.exists() else {}
+        private = self._private_path()
+        data = json.loads(private.read_text()) if private.exists() else {}
         site_private = (data.get('sites', {}).get(site_id) or {})
         uid = str(site_private.get('expected_uid') or '').strip()
         valid_uid = uid.isdigit() and uid != '0' and uid == self._uids.get(site_id)
@@ -305,8 +308,9 @@ class CustomSiteLogin(_PluginBase):
             raise ValueError('本机 KEY 不能与MP 默认 CookieCloud 来源共用')
         if not isinstance(password, str) or not password:
             raise ValueError('请同时填写本机 CookieCloud 的端对端加密密码')
+        private = self._private_path()
         try:
-            data = json.loads(PRIVATE.read_text())
+            data = json.loads(private.read_text())
             key = key or data['mac']['key']
             if not re.fullmatch(r'[a-zA-Z0-9]{5,128}', key) or key == get_runtime_setting('COOKIECLOUD_KEY'):
                 raise ValueError('invalid source key')
@@ -318,23 +322,59 @@ class CustomSiteLogin(_PluginBase):
         except Exception:
             raise ValueError('新 KEY 或密码无法解开当前上传；请核对后在扩展中重新上传，再保存') from None
         data['mac'] = {'key': key, 'password': password}
-        PRIVATE.parent.mkdir(parents=True, exist_ok=True)
-        PRIVATE.parent.chmod(0o700)
         self._write_private(data)
 
-    @staticmethod
-    def _write_private(data):
-        PRIVATE.parent.mkdir(parents=True, exist_ok=True)
-        PRIVATE.parent.chmod(0o700)
+    def _private_path(self):
+        """Return MoviePilot's dedicated data path for this plugin instance."""
+        return self.get_data_path() / 'sources.json'
+
+    def _migrate_private_storage(self):
+        """Move the legacy credential file into MP's managed plugin data directory."""
+        private = self._private_path()
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.parent.chmod(0o700)
+        if private.exists():
+            private.chmod(0o600)
+            if LEGACY_PRIVATE.exists():
+                try:
+                    if json.loads(LEGACY_PRIVATE.read_text()) == json.loads(private.read_text()):
+                        LEGACY_PRIVATE.unlink()
+                    else:
+                        logger.warning('检测到新旧两份不同的凭据文件，已优先使用插件数据目录中的版本；请人工核对旧文件')
+                except Exception:
+                    logger.warning('旧版凭据文件无法安全清理，已继续使用插件数据目录中的版本')
+            return
+        if not LEGACY_PRIVATE.exists():
+            return
+        try:
+            data = json.loads(LEGACY_PRIVATE.read_text())
+            if not isinstance(data, dict):
+                raise ValueError('invalid legacy private data')
+            self._write_private(data)
+            if json.loads(private.read_text()) != data:
+                raise ValueError('migrated private data mismatch')
+            try:
+                LEGACY_PRIVATE.unlink()
+            except OSError:
+                logger.warning('凭据已迁移，但旧版 sources.json 无法删除；请核对权限后人工清理')
+            logger.info('自定义网站自动登录：凭据已迁移到 ' + str(private))
+        except Exception:
+            raise ValueError('旧版凭据迁移失败，未启用插件；请保留原文件并检查 /config 写入权限') from None
+
+    def _write_private(self, data):
+        private = self._private_path()
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.parent.chmod(0o700)
         temporary = None
         try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=PRIVATE.parent, prefix='.source-', delete=False) as handle:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=private.parent, prefix='.source-', delete=False) as handle:
                 temporary = Path(handle.name)
                 os.chmod(handle.name, 0o600)
                 json.dump(data, handle, ensure_ascii=False)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, PRIVATE)
+            os.replace(temporary, private)
+            private.chmod(0o600)
         except Exception:
             raise ValueError('凭据文件保存失败，原有配置未主动替换') from None
         finally:
@@ -351,7 +391,8 @@ class CustomSiteLogin(_PluginBase):
             raise ValueError('请填写正确的色花堂数字 UID')
         accounts.parse_manual_cookie(cookie)
         try:
-            data = json.loads(PRIVATE.read_text()) if PRIVATE.exists() else {}
+            private = self._private_path()
+            data = json.loads(private.read_text()) if private.exists() else {}
         except Exception:
             raise ValueError('现有私密配置无法读取，未覆盖原文件') from None
         data.setdefault('mac', {'key': '', 'password': ''})
@@ -396,7 +437,8 @@ class CustomSiteLogin(_PluginBase):
         if mode == 'manual':
             accounts.parse_site_cookie(cookie, site_id)
         try:
-            data = json.loads(PRIVATE.read_text()) if PRIVATE.exists() else {}
+            private = self._private_path()
+            data = json.loads(private.read_text()) if private.exists() else {}
         except Exception:
             raise ValueError('现有私密配置无法读取，未覆盖原文件') from None
         data.setdefault('mac', {'key': '', 'password': ''})
@@ -418,7 +460,8 @@ class CustomSiteLogin(_PluginBase):
             if current != uid:
                 raise ValueError('authenticated UID differs from the pinned account')
             return False
-        data = json.loads(PRIVATE.read_text()) if PRIVATE.exists() else {}
+        private = self._private_path()
+        data = json.loads(private.read_text()) if private.exists() else {}
         data.setdefault('mac', {'key': '', 'password': ''})
         site = data.setdefault('sites', {}).setdefault(site_id, {})
         site['expected_uid'] = uid
@@ -433,8 +476,8 @@ class CustomSiteLogin(_PluginBase):
         if not accounts.ACCOUNT_ID.fullmatch(account_id):
             raise ValueError('账号标识格式错误')
         try:
-            data = json.loads(PRIVATE.read_text())
-            accounts.load_sehuatang_accounts(data)
+            data = json.loads(self._private_path().read_text())
+            catalog = accounts.load_sehuatang_accounts(data)
         except Exception:
             raise ValueError('现有私密配置无法读取，未覆盖原文件') from None
         current = next((item for item in catalog if item['id'] == account_id), None)
@@ -473,7 +516,7 @@ class CustomSiteLogin(_PluginBase):
         if not accounts.ACCOUNT_ID.fullmatch(account_id):
             raise ValueError('账号标识格式错误')
         try:
-            data = json.loads(PRIVATE.read_text())
+            data = json.loads(self._private_path().read_text())
             catalog = accounts.load_sehuatang_accounts(data)
         except Exception:
             raise ValueError('现有私密配置无法读取，未删除账号') from None
@@ -506,9 +549,10 @@ class CustomSiteLogin(_PluginBase):
             return _ACCOUNT_LOCKS.setdefault(account_id, threading.Lock())
 
     def _account_catalog(self):
-        if not PRIVATE.exists():
+        private = self._private_path()
+        if not private.exists():
             raise ValueError('private account configuration missing')
-        data = json.loads(PRIVATE.read_text())
+        data = json.loads(private.read_text())
         catalog = accounts.load_sehuatang_accounts(data)
         if not catalog:
             raise ValueError('no Sehuatang account configured')

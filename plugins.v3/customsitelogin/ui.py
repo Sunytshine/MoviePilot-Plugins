@@ -262,7 +262,7 @@ def form(plugin):
                               autocomplete='new-password',
                               hint='从已登录浏览器复制 Cookie 请求头，例如 xxx_saltkey=...; xxx_auth=...')),
                 ]),
-                note('四项填写后保存即写入 /config/custom-site-login/sources.json；Cookie 字段不会保存在普通插件配置，也不会回显。相同账号标识会安全更新。'),
+                note('四项填写后保存即写入 /config/plugins/CustomSiteLogin/sources.json；Cookie 字段不会保存在普通插件配置，也不会回显。相同账号标识会安全更新。'),
                 manual_feedback,
             ]),
         ], value='manual-account')], style='margin-bottom:16px;'),
