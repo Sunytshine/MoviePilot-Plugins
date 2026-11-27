@@ -7,14 +7,14 @@
 在 MoviePilot V3 的插件市场设置中添加：
 
 ```text
-https://github.com/huaziqian/MoviePilot-Plugins
+https://github.com/Sunytshine/MoviePilot-Plugins
 ```
 
 或在 Docker Compose 中设置：
 
 ```yaml
 environment:
-  PLUGIN_MARKET: https://github.com/huaziqian/MoviePilot-Plugins
+  PLUGIN_MARKET: https://github.com/Sunytshine/MoviePilot-Plugins
 ```
 
 如果还要保留其他插件市场，多个地址按 MoviePilot 当前版本要求使用英文逗号分隔。
