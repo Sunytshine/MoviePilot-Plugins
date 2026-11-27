@@ -1,6 +1,6 @@
 # MoviePilot V3 自用插件集合
 
-由大水群大佬们及个人ai维护的 MoviePilot V3 插件仓库，采用 `plugins.v3/ + package.v3.json` 标准结构。
+个人维护的 MoviePilot V3 插件仓库，采用 `plugins.v3/ + package.v3.json` 标准结构。
 
 ## 添加到 MoviePilot
 
@@ -23,7 +23,7 @@ environment:
 
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
-| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.7.8 | 色花堂多账号、Chiphell 每日奖励、颠影签到与转盘 |
+| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.7.9 | 色花堂多账号、Chiphell 每日奖励、颠影签到与转盘 |
 
 ## 目录结构
 
@@ -38,5 +38,9 @@ MoviePilot-Plugins/
         └── models/
 ```
 
-本仓库不保存 Cookie、UID、CookieCloud KEY/密码、通知 Token、执行历史或
-`/config/custom-site-login/sources.json`。安装后请使用自己的凭据。
+刷新插件市场后直接安装或升级“自定义网站自动登录”，以后无需再下载 ZIP 或配置
+`PLUGIN_LOCAL_REPO_PATHS`。私密 Cookie、UID 和 CookieCloud 凭据只保存在用户自己的
+`/config/plugins/CustomSiteLogin/sources.json`，不会进入本仓库或普通插件配置。
+
+本仓库不保存 Cookie、UID、CookieCloud KEY/密码、通知 Token、执行历史、检查点、数据库
+或本机绝对路径。安装后请使用自己的凭据，禁止上传或分享 `sources.json`。
