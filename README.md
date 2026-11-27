@@ -1,0 +1,42 @@
+# MoviePilot V3 自用插件集合
+
+个人维护的 MoviePilot V3 插件仓库，采用 `plugins.v3/ + package.v3.json` 标准结构。
+
+## 添加到 MoviePilot
+
+在 MoviePilot V3 的插件市场设置中添加：
+
+```text
+https://github.com/huaziqian/MoviePilot-Plugins
+```
+
+或在 Docker Compose 中设置：
+
+```yaml
+environment:
+  PLUGIN_MARKET: https://github.com/huaziqian/MoviePilot-Plugins
+```
+
+如果还要保留其他插件市场，多个地址按 MoviePilot 当前版本要求使用英文逗号分隔。
+
+## 插件列表
+
+| 插件 | 版本 | 说明 |
+| --- | --- | --- |
+| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.7.8 | 色花堂多账号、Chiphell 每日奖励、颠影签到与转盘 |
+
+## 目录结构
+
+```text
+MoviePilot-Plugins/
+├── package.v3.json
+└── plugins.v3/
+    └── customsitelogin/
+        ├── __init__.py
+        ├── pyproject.toml
+        ├── README.md
+        └── models/
+```
+
+本仓库不保存 Cookie、UID、CookieCloud KEY/密码、通知 Token、执行历史或
+`/config/custom-site-login/sources.json`。安装后请使用自己的凭据。
