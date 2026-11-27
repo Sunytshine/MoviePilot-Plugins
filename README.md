@@ -43,4 +43,4 @@ MoviePilot-Plugins/
 `/config/plugins/CustomSiteLogin/sources.json`，不会进入本仓库或普通插件配置。
 
 本仓库不保存 Cookie、UID、CookieCloud KEY/密码、通知 Token、执行历史、检查点、数据库
-或本机绝对路径。安装后请使用自己的凭据，禁止上传或分享 `sources.json`。
+或本机绝对路径。安装后请使用自己的凭据，请勿上传或分享本地文件 `sources.json`。
