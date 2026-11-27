@@ -9,6 +9,8 @@ ENDPOINT = 'plugin/CustomSiteLogin/view'
 PAGE_SIZE = 10
 MUTED = 'opacity:.68;font-size:12px;line-height:1.6;'
 COLORS = {'success':'#2ea87b','failed':'#e46e73','unconfirmed':'#d9a74b','pending':'#8492a6'}
+MARKET_URL = 'https://github.com/Sunytshine/MoviePilot-Plugins'
+PRIVATE_PATH = '/config/plugins/CustomSiteLogin/sources.json'
 
 
 def node(component, content=None, text=None, **props):
@@ -109,6 +111,57 @@ def source_cards(sources):
             content.insert(-1, node('div', text='；'.join(labels), style=MUTED))
         cards.append(node('VCol',content=[node('VCard',content=[node('VCardText',content=content)],variant='outlined',style='height:100%;')],cols=12,md=6))
     return node('VRow',content=cards,style='margin-bottom:16px;')
+
+
+def code_block(title, text):
+    """Render a dependency-free code block that is easy to select and copy."""
+    return node('div', content=[
+        node('div', text=title, style='font-size:12px;font-weight:600;margin:0 0 6px;'),
+        node('pre', text=text, style=(
+            'margin:0 0 14px;padding:12px 14px;border-radius:8px;overflow-x:auto;'
+            'white-space:pre-wrap;overflow-wrap:anywhere;user-select:all;cursor:text;'
+            'font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;'
+            'background:rgba(var(--v-theme-on-surface),.06);'
+            'border:1px solid rgba(var(--v-theme-on-surface),.10);')),
+    ])
+
+
+def deployment_help():
+    """Concise in-product deployment guide; code blocks remain client-copyable."""
+    compose = 'environment:\n  PLUGIN_MARKET: ' + MARKET_URL
+    backup = (
+        "docker exec moviepilot sh -lc '\n"
+        "stamp=$(date +%Y%m%d-%H%M%S)\n"
+        "src=/config/plugins/CustomSiteLogin/sources.json\n"
+        "dst=/config/plugins/CustomSiteLogin/backup-$stamp\n"
+        "mkdir -p \"$dst\"\n"
+        "[ ! -f \"$src\" ] || cp -a \"$src\" \"$dst/sources.json\"\n"
+        "echo \"$dst\"\n'"
+    )
+    return node('details', content=[
+        node('summary', text='安装、升级与备份帮助（代码可复制）',
+             style='cursor:pointer;font-size:14px;font-weight:600;padding:12px 0;'),
+        node('VAlert', text=(
+            '推荐使用插件库安装。v1.8.0 已兼容 MoviePilot 自带的 numpy 2.5.x，'
+            '不需要也不应在 /opt/venv 中手工升级 numpy。'),
+             type='info', variant='tonal', density='compact',
+             style='line-height:1.7;margin:0 0 14px;'),
+        code_block('插件库地址', MARKET_URL),
+        code_block('Docker Compose', compose),
+        node('ol', content=[
+            node('li', text='重新创建 MoviePilot 容器，进入插件市场刷新并安装或升级。'),
+            node('li', text='首次配置先关闭总开关，填写自己的 Cookie/UID 后再启用。'),
+            node('li', text='如需沿用已有凭据，备份后手动将 sources.json 放到以下路径。'),
+        ], style='font-size:13px;line-height:1.9;padding-left:22px;margin:0 0 14px;'),
+        code_block('凭据文件路径', PRIVATE_PATH),
+        code_block('升级前备份', backup),
+        node('p', text=(
+            '复制提示：单击代码块后按 Ctrl+C；手机端长按复制。sources.json 含 Cookie，'
+            '禁止上传到 GitHub、发送给他人或放入普通插件目录。'),
+             style=MUTED + 'margin:0 0 8px;'),
+    ], style=(
+        'margin:4px 0 20px;padding:0 14px 10px;'
+        'border:1px solid rgba(var(--v-theme-on-surface),.10);border-radius:8px;'))
 
 
 def form(plugin):
@@ -363,7 +416,7 @@ def page(plugin):
     if update:children.append(node('VAlert',text=update.get('at','')+' · '+update.get('message',''),type='success' if update.get('success') else 'warning',variant='tonal',density='compact',style='margin:0 0 18px;'))
     source_detail=node('details',content=[node('summary',text=f'MP CookieCloud 状态 · {sum(s.get("decrypted",False) for s in sources)}/{len(sources)} 份可解密',style='cursor:pointer;font-size:13px;font-weight:500;padding:12px 0;'),source_cards(sources)],style='margin:4px 0 20px;')
     if not view['site_id']:
-        children+=[source_detail,node('h3',text='站点总览',style='font-size:16px;margin:12px 0;'),filters(view,overview=True)]
+        children+=[source_detail,deployment_help(),node('h3',text='站点总览',style='font-size:16px;margin:12px 0;'),filters(view,overview=True)]
         rows=[]
         for summary in summaries:
             if summary['id']=='sehuatang' and summary['accounts']:
