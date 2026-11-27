@@ -1,6 +1,6 @@
 # MoviePilot V3 自用插件集合
 
-个人维护的 MoviePilot V3 插件仓库，采用 `plugins.v3/ + package.v3.json` 标准结构。
+由大水群大佬们及个人ai维护的 MoviePilot V3 插件仓库，采用 `plugins.v3/ + package.v3.json` 标准结构。
 
 ## 添加到 MoviePilot
 
