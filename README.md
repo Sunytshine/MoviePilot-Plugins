@@ -23,7 +23,7 @@ environment:
 
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
-| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.0 | 色花堂多账号、Chiphell 每日奖励、颠影签到与转盘 |
+| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.1 | 色花堂多账号、Chiphell 每日奖励、颠影签到与转盘 |
 
 ## 目录结构
 
