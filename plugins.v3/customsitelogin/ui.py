@@ -97,8 +97,8 @@ def source_cards(sources):
     for i,source in enumerate(sources):
         okay=source.get('decrypted',False)
         title='来源 A · MP 已有配置' if source['id']=='primary' else '来源 B · 可选备用来源'
-        content=[node('div',text=title,style='font-weight:600;margin-bottom:6px;'),badge(source['message'],'success' if okay else 'failed' if source.get('configured') else 'pending'),
-                 node('div',text='最近上传：'+(source.get('uploaded_at') or '暂无上传'),style=MUTED),
+        content=[node('div',text=title,style='font-weight:600;margin-bottom:6px;'),badge(source['message'],'success' if okay else 'pending' if source.get('remote') or not source.get('configured') else 'failed'),
+                 node('div',text='最近本地上传：'+(source.get('uploaded_at') or '暂无上传'),style=MUTED),
                  node('p',text='自动读取 MP 原有 CookieCloud 配置，无需在这里重复填写。' if source['id']=='primary' else '这份来源由本插件独立保存，只在换 KEY / 加密密码时更新。',style=MUTED)]
         site_cookies = source.get('site_cookies') or {}
         if site_cookies:
@@ -106,7 +106,8 @@ def source_cards(sources):
             for site_id, name in (('chiphell', 'Chiphell'), ('dian115', '颠影')):
                 status = site_cookies.get(site_id) or {}
                 labels.append('{}：{}（{} 条）'.format(
-                    name, '登录 Cookie 完整' if status.get('complete') else '未找到完整登录 Cookie',
+                    name, ('找到登录 Cookie，待站点核验' if status.get('complete')
+                           else '未找到登录 Cookie'),
                     status.get('count', 0)))
             content.insert(-1, node('div', text='；'.join(labels), style=MUTED))
         cards.append(node('VCol',content=[node('VCard',content=[node('VCardText',content=content)],variant='outlined',style='height:100%;')],cols=12,md=6))
@@ -282,6 +283,8 @@ def form(plugin):
                               type='password', autocomplete='new-password', hint=cookie_hint)),
                 ]),
                 note('保存后凭据只写入私密 sources.json；总开关开启且站点已选中时，约 5 秒后自动执行一次。'),
+                *([note('默认从 MoviePilot CookieCloud 读取。已绑定 UID 时只接受该账号；旧登录态失效后，只有同 UID 的新 Cookie 验证成功才会替换。手动模式单独保存。')]
+                  if site_id == 'chiphell' else []),
                 feedback,
             ]),
         ], value=site_id + '-credential')], style='margin-bottom:16px;')
@@ -414,7 +417,9 @@ def page(plugin):
     children=[header,counters]
     update=plugin.get_data('source_update_status_v1')
     if update:children.append(node('VAlert',text=update.get('at','')+' · '+update.get('message',''),type='success' if update.get('success') else 'warning',variant='tonal',density='compact',style='margin:0 0 18px;'))
-    source_detail=node('details',content=[node('summary',text=f'MP CookieCloud 状态 · {sum(s.get("decrypted",False) for s in sources)}/{len(sources)} 份可解密',style='cursor:pointer;font-size:13px;font-weight:500;padding:12px 0;'),source_cards(sources)],style='margin:4px 0 20px;')
+    source_status = ('远程来源 · 执行时核验' if any(s.get('remote') for s in sources) else
+                     f'{sum(s.get("decrypted", False) for s in sources)}/{len(sources)} 份本地快照可解密')
+    source_detail=node('details',content=[node('summary',text='MP CookieCloud 状态 · '+source_status,style='cursor:pointer;font-size:13px;font-weight:500;padding:12px 0;'),source_cards(sources)],style='margin:4px 0 20px;')
     if not view['site_id']:
         children+=[source_detail,deployment_help(),node('h3',text='站点总览',style='font-size:16px;margin:12px 0;'),filters(view,overview=True)]
         rows=[]
@@ -445,6 +450,8 @@ def page(plugin):
             source_label='来源：'+latest.get('source_label','未取得有效 Cookie')
             if not latest and cookie_ready:
                 source_label='CookieCloud 已找到完整登录 Cookie；尚未执行'
+            elif item['id'] == 'chiphell' and not latest:
+                source_label='尚未执行；首次检查后显示登录结果'
             table_rows.append([value(spec['name'],enabled_label),badge(item['label'],item['status']),
                 value(balance.get(spec['balance_field']),spec['currency']+' · '+balance.get('day','暂无有效记录')),
                 value(latest.get('checked_at'),source_label),

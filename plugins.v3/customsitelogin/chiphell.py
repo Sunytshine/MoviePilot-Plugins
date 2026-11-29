@@ -10,6 +10,30 @@ PATHS = ('forum.php', 'home.php?mod=spacecp&ac=credit&op=base',
          'home.php?mod=spacecp&ac=credit&op=log')
 
 
+def has_auth_cookie(cookies):
+    """A salt cookie alone cannot authenticate; the site validates the auth cookie."""
+    return any(cookie['name'].endswith('_auth') for cookie in cookies)
+
+
+def profile_uid(href):
+    try:
+        url = urlsplit(href or '')
+        if url.netloc and url.hostname not in ('chiphell.com', 'www.chiphell.com'):
+            return None
+        pretty = re.fullmatch(r'/?space-uid-([1-9]\d*)\.html', url.path)
+        if pretty:
+            return pretty.group(1)
+        if url.path.lstrip('/') != 'home.php':
+            return None
+        query = parse_qs(url.query)
+        values = query.get('uid', [])
+        if query.get('mod') == ['space'] and len(values) == 1:
+            return values[0] if re.fullmatch(r'[1-9]\d*', values[0]) else None
+    except ValueError:
+        return None
+    return None
+
+
 def clean(node):
     return ' '.join(node.text_content().split())
 
@@ -21,8 +45,14 @@ def parse_page(body):
         node.drop_tree()
     logout = bool(document.xpath('//a[contains(@href,"action=logout")]'))
     uid = next(iter(script_uids)) if len(script_uids) == 1 else None
-    links = document.xpath('//a[contains(@href,"space-uid-")]')
-    own_link = bool(uid and any(re.search(r'\bspace-uid-' + re.escape(uid) + r'\.html', a.get('href') or '') for a in links))
+    links = document.xpath('//a[@href]')
+    own_link = bool(uid and any(profile_uid(a.get('href')) == uid for a in links))
+    if not script_uids:
+        header = document.xpath('//*[@id="um"][.//a[contains(@href,"action=logout")]]//a[@href]')
+        own_uids = {profile_uid(a.get('href')) for a in header} - {None}
+        if len(own_uids) == 1:
+            uid = next(iter(own_uids))
+            own_link = True
     text = clean(document)
     logged = bool(logout and uid and uid != '0' and own_link and '您需要先登录' not in text)
     result = {'logged_in': logged, 'uid': uid if logged else None, 'total': None,
@@ -46,7 +76,10 @@ def parse_page(body):
         if rows[0] == ['动作名称', '总次数', '周期次数', '邪恶指数', '门户文章', '最后奖励时间']:
             for row in rows[1:]:
                 if len(row) == 6 and row[0] == '每天登录' and re.fullmatch(r'[+-]?\d+', row[3]):
-                    datetime.strptime(row[5], '%Y-%m-%d %H:%M')
+                    try:
+                        datetime.strptime(row[5], '%Y-%m-%d %H:%M')
+                    except ValueError:
+                        continue
                     result.update(reward_time=row[5], reward_amount=int(row[3]))
         if rows[0] == ['操作', '积分变更', '详情', '变更时间']:
             for row in rows[1:]:

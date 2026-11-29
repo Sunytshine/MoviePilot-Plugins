@@ -187,8 +187,12 @@ def parse_site_cookie(value, site_id='sehuatang'):
             'path': '/', 'secure': True, 'httpOnly': False,
         })
     names = {item['name'] for item in cookies}
-    complete = ('portal_token' in names if site_id == 'dian115' else
-                any(name.endswith('_auth') and name[:-5] + '_saltkey' in names for name in names))
+    if site_id == 'chiphell':
+        from .chiphell import has_auth_cookie
+        complete = has_auth_cookie(cookies)
+    else:
+        complete = ('portal_token' in names if site_id == 'dian115' else
+                    any(name.endswith('_auth') and name[:-5] + '_saltkey' in names for name in names))
     if not complete:
         raise ValueError('manual cookie lacks a complete login session')
     return cookies

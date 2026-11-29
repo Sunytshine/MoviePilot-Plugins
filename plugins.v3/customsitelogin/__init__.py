@@ -25,7 +25,7 @@ _STATE_LOCK = threading.RLock()
 class CustomSiteLogin(_PluginBase):
     plugin_name = '自定义网站自动登录'
     plugin_desc = '集中管理自定义网站登录、每日奖励与分站点日志，支持 CookieCloud 和手动账号 Cookie。'
-    plugin_version = '1.8.0'
+    plugin_version = '1.8.1'
     plugin_author = 'Sunytshine'
     author_url = 'https://github.com/Sunytshine'
     plugin_icon = 'mdi-web-check'
@@ -250,7 +250,7 @@ class CustomSiteLogin(_PluginBase):
             sources = [{'label': core.SITES[site_id]['name'] + ' 手动 Cookie',
                         'manual_cookie': cookie}]
         else:
-            if not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
+            if site_id != 'chiphell' and not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
                 raise ValueError('local cookie service disabled')
             sources = [{
                 'label': 'MP 默认 CookieCloud 来源',
@@ -258,8 +258,9 @@ class CustomSiteLogin(_PluginBase):
                 'password': get_runtime_setting('COOKIECLOUD_PASSWORD') or '',
             }]
         # MP CookieCloud contains browser cookies, not a portable UID field.
-        # When no pin exists, the authenticated site response supplies the UID
-        # and _bind_discovered_uid persists it after verification.
+        # When no pin exists, the authenticated site response supplies the UID.
+        if site_id == 'chiphell' and mode == 'mp' and not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
+            sources = []  # Fetch through MoviePilot's configured remote CookieCloud.
         return uid if valid_uid else None, sources
 
     def _load_site_candidates(self, site_id, specs, now):
@@ -281,6 +282,19 @@ class CustomSiteLogin(_PluginBase):
         if self._source_modes.get(site_id) != 'mp':
             return [], {'attempted': False, 'found': False}
         try:
+            if not all(get_runtime_setting(key) for key in ('COOKIECLOUD_KEY', 'COOKIECLOUD_PASSWORD')):
+                return [], {'attempted': False, 'found': False, 'reason': 'cloud_not_configured'}
+            if site_id == 'chiphell':
+                if get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
+                    # Re-read the snapshot with its original domain, expiry and path metadata.
+                    _, specs = self._source_specs(site_id)
+                    candidates, errors = self._load_site_candidates(site_id, specs, now)
+                    status = {'attempted': True, 'found': bool(candidates)}
+                    if errors:
+                        status['reason'] = errors[0]['reason']
+                    return candidates, status
+                if not get_runtime_setting('COOKIECLOUD_HOST'):
+                    return [], {'attempted': False, 'found': False, 'reason': 'cloud_not_configured'}
             try:
                 from app.sdk._legacy.cookiecloud import CookieCloudHelper
             except ImportError:
@@ -290,7 +304,10 @@ class CustomSiteLogin(_PluginBase):
                 downloaded, core.SITES[site_id]['domains'], site_id, now)
             logger.info('自定义网站自动登录 [{}]：已请求 MP CookieCloud 即时同步，{}'.format(
                 core.SITES[site_id]['name'], '找到可用登录态' if candidates else '未找到可用登录态'))
-            return candidates, {'attempted': True, 'found': bool(candidates)}
+            status = {'attempted': True, 'found': bool(candidates)}
+            if site_id == 'chiphell' and not candidates:
+                status['reason'] = 'chiphell_cloud_missing_auth' if downloaded else 'cloud_download_empty'
+            return candidates, status
         except Exception as exc:
             logger.warning('自定义网站自动登录 [{}]：MP CookieCloud 即时同步未完成 {}'.format(
                 core.SITES[site_id]['name'], type(exc).__name__))
@@ -326,6 +343,78 @@ class CustomSiteLogin(_PluginBase):
     def _private_path(self):
         """Return MoviePilot's dedicated data path for this plugin instance."""
         return self.get_data_path() / 'sources.json'
+
+    def _chiphell_cached_candidate(self, uid, now):
+        if not uid:
+            return None
+        private = self._private_path()
+        if not private.is_file():
+            return None
+        chiphell_config = (json.loads(private.read_text()).get('sites') or {}).get('chiphell') or {}
+        saved = chiphell_config.get('cookiecloud_verified')
+        if not isinstance(saved, dict) or saved.get('uid') != uid:
+            return None
+        updated_at = saved.get('updated_at')
+        if core.display_time(updated_at) is None:
+            return None
+        cookies = core.snapshot_cookies({'cookie_data': {'chiphell': saved.get('cookies')}},
+                                        now, core.SITES['chiphell']['domains'])
+        if not core.cookies_complete(cookies, core.SITES['chiphell']['domains']):
+            return None
+        return {'label': 'Chiphell 上次验证通过的 CookieCloud 凭据',
+                'updated_at': updated_at, 'cookies': cookies, 'from_cache': True}
+
+    def _remember_chiphell_cookie(self, uid, candidate):
+        expected = self._uids.get('chiphell')
+        if not uid or expected and expected != uid:
+            raise ValueError('authenticated UID differs from the pinned account')
+        if candidate.get('from_cache'):
+            return
+        private = self._private_path()
+        data = json.loads(private.read_text()) if private.is_file() else {}
+        site = data.setdefault('sites', {}).setdefault('chiphell', {})
+        if str(site.get('expected_uid') or '0') not in ('0', uid):
+            raise ValueError('authenticated UID differs from the saved account')
+        site['expected_uid'] = uid
+        site['cookiecloud_verified'] = {
+            'uid': uid, 'updated_at': candidate['updated_at'], 'cookies': candidate['cookies'],
+        }
+        self._write_private(data)
+        self._uids['chiphell'] = uid
+
+    def _check_chiphell_cookiecloud(self, candidates, uid, now, run, cancelled):
+        """Verify the cached account first and try each distinct session at most once."""
+        cached = self._chiphell_cached_candidate(uid, now)
+        if cached:
+            candidates.insert(0, cached)
+        seen = set()
+
+        def distinct(rows):
+            output = []
+            for row in rows:
+                signature = frozenset(
+                    (c['name'], c['value'], c['domain'].lstrip('.').lower(), c.get('path') or '/')
+                    for c in row['cookies'])
+                if signature not in seen:
+                    seen.add(signature)
+                    output.append(row)
+            return output
+
+        candidates = distinct(candidates)
+        status = {'attempted': False, 'found': False}
+        result = run(candidates)
+        if not result.get('logged_in') and not cancelled():
+            fresh, status = self._refresh_cookiecloud_candidates('chiphell', self._now())
+            if fresh:
+                fresh = distinct(fresh)
+                if fresh:
+                    retried = run(fresh)
+                    retried['attempts'] = result['attempts'] + retried['attempts']
+                    result, candidates = retried, fresh
+                else:
+                    status['reason'] = 'cloud_same_cookies'
+        selected = result.pop('_candidate_index', None)
+        return result, status, candidates[selected] if selected is not None else None
 
     def _prepare_private_storage(self):
         """Set permissions for the plugin's private credential storage."""
@@ -419,6 +508,8 @@ class CustomSiteLogin(_PluginBase):
         sites = data.setdefault('sites', {})
         site = sites.setdefault(site_id, {})
         if uid:
+            if site_id == 'chiphell' and uid != str(site.get('expected_uid') or ''):
+                site.pop('cookiecloud_verified', None)
             site['expected_uid'] = uid
         if mode == 'manual':
             site['manual_cookie'] = cookie
@@ -818,36 +909,23 @@ class CustomSiteLogin(_PluginBase):
                 self.save_data(site_id + '_retry_v1', budget)
             uid, specs = self._source_specs(site_id)
             candidates, errors = self._load_site_candidates(site_id, specs, self._now())
-            refreshed = False
             refresh_status = {'attempted': False, 'found': False}
-            if site_id == 'chiphell' and self._source_modes.get(site_id) == 'mp' and not candidates:
-                candidates, refresh_status = self._refresh_cookiecloud_candidates(
-                    site_id, self._now())
-                refreshed = True
+            verified_candidate = None
             proxy = get_runtime_setting('PROXY_HOST') if self._proxies[site_id] else None
             if self._proxies[site_id] and not proxy:
                 raise ValueError('configured proxy missing')
-            result = core.run_check(site_id, candidates, uid, self._now(), self.get_data(site_id + '_balance_v1'),
-                                    should_stop=cancelled, clock=self._now,
-                                    proxies={'http': proxy, 'https': proxy} if proxy else None)
-            if (site_id == 'chiphell' and self._source_modes.get(site_id) == 'mp'
-                    and not result.get('logged_in') and not refreshed and not cancelled()):
-                fresh, refresh_status = self._refresh_cookiecloud_candidates(
-                    site_id, self._now())
-                refreshed = True
-                if fresh:
-                    result = core.run_check(
-                        site_id, fresh, uid, self._now(),
-                        self.get_data(site_id + '_balance_v1'),
-                        should_stop=cancelled, clock=self._now,
-                        proxies={'http': proxy, 'https': proxy} if proxy else None)
-                    candidates = fresh
-            if (site_id in ('chiphell', 'dian115') and result.get('logged_in')
-                    and self._source_modes.get(site_id) == 'mp'):
-                self._bind_discovered_uid(site_id, result.get('uid'))
-                uid = self._uids.get(site_id)
-                if budget is not None and not budget.get('uid'):
-                    budget['uid'] = uid
+
+            def run(rows):
+                return core.run_check(site_id, rows, uid, self._now(), self.get_data(site_id + '_balance_v1'),
+                                      should_stop=cancelled, clock=self._now,
+                                      proxies={'http': proxy, 'https': proxy} if proxy else None)
+
+            if site_id == 'chiphell' and self._source_modes.get(site_id) == 'mp':
+                result, refresh_status, verified_candidate = self._check_chiphell_cookiecloud(
+                    candidates, uid, self._now(), run, cancelled)
+            else:
+                result = run(candidates)
+                result.pop('_candidate_index', None)
             if site_id == 'sehuatang' and (self._checkin_enabled or verify_only) and result.get('logged_in') and not cancelled():
                 try:
                     chosen = next(c for c in candidates if c['label'] == result.get('source_label'))
@@ -872,6 +950,10 @@ class CustomSiteLogin(_PluginBase):
             with _STATE_LOCK:
                 if cancelled() or result.get('status') == 'cancelled':
                     return {'success': False, 'message': '设置已变更，本次检查已停止'}
+                if verified_candidate is not None:
+                    self._remember_chiphell_cookie(result['uid'], verified_candidate)
+                    if budget is not None and not budget.get('uid'):
+                        budget['uid'] = result['uid']
                 result.update(site_id=site_id, source_errors=errors,
                               cookiecloud_refresh=refresh_status)
                 if budget is not None:
@@ -1544,6 +1626,10 @@ class CustomSiteLogin(_PluginBase):
         try:
             specs = [{'id': 'primary', 'key': get_runtime_setting('COOKIECLOUD_KEY') or '',
                       'password': get_runtime_setting('COOKIECLOUD_PASSWORD') or ''}]
+            if not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL') and get_runtime_setting('COOKIECLOUD_HOST'):
+                configured = bool(specs[0]['key'] and specs[0]['password'])
+                return [{'id': 'primary', 'configured': configured, 'decrypted': False,
+                         'remote': True, 'message': '远程来源 · 执行时读取' if configured else '远程来源凭据未配置'}]
         except Exception:
             specs = [{'id': 'primary', 'key': '', 'password': ''}]
         results = []
@@ -1640,7 +1726,15 @@ class CustomSiteLogin(_PluginBase):
 
     @staticmethod
     def _details(row):
-        labels = {'confirmed': '奖励已确认', 'unconfirmed': '已登录，奖励未确认', 'account_not_verified': '登录态或账号未通过核验',
+        labels = {'confirmed': '奖励已确认', 'unconfirmed': '已登录，奖励未确认', 'account_not_verified': '站点未确认登录，Cookie 可能已失效',
+                  'uid_mismatch': '站点返回的 UID 与绑定账号不符',
+                  'snapshot_missing': '未收到本地 CookieCloud 快照',
+                  'chiphell_no_cookies': '快照里没有未过期的 Chiphell Cookie',
+                  'chiphell_auth_missing': '快照里有 Chiphell Cookie，但缺少登录凭据',
+                  'chiphell_cloud_missing_auth': '即时同步结果中没有 Chiphell 登录凭据',
+                  'cloud_download_empty': 'MoviePilot 未返回可用的 CookieCloud 数据',
+                  'cloud_not_configured': 'MoviePilot CookieCloud 配置不完整，请核对 Key、加密密码和远程地址（如使用远程）',
+                  'cloud_same_cookies': '即时同步没有取得不同的 Chiphell 登录凭据',
                   'ReadTimeout': '读取超时', 'ConnectTimeout': '连接超时', 'ConnectionError': '连接失败',
                   'UnicodeDecodeError': 'CookieCloud 解密失败，请核对本机 KEY 与加密密码',
                   'JSONDecodeError': 'CookieCloud 数据解密或解析失败', 'ValueError': '未找到完整有效的本站登录 Cookie，或数据未通过校验'}
@@ -1648,4 +1742,9 @@ class CustomSiteLogin(_PluginBase):
         if row.get('error_type'):
             parts.append('检查未完成：' + labels.get(row['error_type'], '检查异常'))
         parts.extend(x.get('source', '') + '：' + labels.get(x.get('reason'), '来源暂不可用') for x in row.get('source_errors', []))
+        refresh = row.get('cookiecloud_refresh') or {}
+        if refresh.get('reason'):
+            parts.append('CookieCloud：' + labels.get(refresh['reason'], '即时同步未完成'))
+        if refresh.get('error_type'):
+            parts.append('CookieCloud：' + labels.get(refresh['error_type'], '即时同步未完成'))
         return '；'.join(parts) or '无额外错误'

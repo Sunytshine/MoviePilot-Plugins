@@ -2,6 +2,12 @@
 
 MoviePilot V3 插件：管理色花堂多账号、Chiphell 每日奖励和颠影签到/转盘。
 
+## v1.8.1
+
+- Chiphell 默认读取 MoviePilot CookieCloud。已手动选择 Cookie 的用户可以在插件设置中切换来源。
+- 首次登录成功后自动绑定站点返回的 UID。已有绑定时，只有同 UID 的新 Cookie 登录成功后才会替换插件中的旧 CookieCloud 凭据。
+- 「查看数据 → Chiphell → 查看记录」区分快照缺少登录 Cookie、站点未确认登录和 UID 不匹配。CookieCloud 显示可解密只表示快照可读。
+
 ## v1.8.0
 
 - 修复安装时 `numpy 当前为 2.5.2，插件要求 ==2.5.4` 的主程序依赖冲突。
@@ -86,7 +92,7 @@ echo "$dst"
 站点规则：
 
 - 色花堂：只使用手动 UID/Cookie，支持多个账号；Cookie 需包含匹配的 `*_saltkey` 和 `*_auth`。
-- Chiphell：支持 MP CookieCloud 或手动 Cookie；MP 来源下 UID 可留空并在首次成功后自动绑定。
+- Chiphell：默认使用 MP CookieCloud，也可选手动 Cookie。首次配置可留空 UID；如浏览器里切换了账号，请在插件设置中填写新账号的数字 UID 并保存。
 - 颠影：支持 MP CookieCloud 或手动 Cookie；手动 Cookie 必须包含 `portal_token`。
 
 保存新凭据后，已启用的网站约 5 秒后执行一次。色花堂开启验证码签到时会继续签到；关闭时
@@ -103,7 +109,8 @@ echo "$dst"
 ## 常见问题
 
 - `manual cookie lacks a complete login session`：Cookie 缺少必需字段或复制了 `Set-Cookie`。
-- `account_not_verified`：Cookie 已过期，或 Cookie 实际账号与 UID 不一致。
+- `account_not_verified`：站点没有返回可核实的登录身份，可能是 Cookie 已过期或站点返回了异常页面。
+- `uid_mismatch`：Chiphell 返回的账号不是当前绑定的 UID，插件不会采用这份 Cookie。若你有多个 Chiphell 账号，可预先填写目标 UID。
 - `configured proxy missing`：站点启用了代理，但 MoviePilot 没有配置 `PROXY_HOST`。
 - CookieCloud 有 Cookie 但显示未启用：还需在插件顶部选中网站并开启总开关。
 - 保存后没有执行：确认总开关、网站选择和插件日志中的“保存后立即执行”。
