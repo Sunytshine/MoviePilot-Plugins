@@ -49,13 +49,14 @@ from .verified_transfer import TransferReview, advance_step, match_subtitle, saf
 
 _POST_LOCK = threading.Lock()
 _U115_LOCK = threading.RLock()
+_MAX_CLOUD_PAIRS = 8
 
 
 class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -431,8 +432,45 @@ class JavOrganizer(_PluginBase):
         )
 
     def _cloud115_watch_dirs(self) -> List[str]:
+        if self._config.get("cloud115_paired"):
+            return [str(source) for source, _ in self._cloud115_pairs()]
         raw = str(self._config.get("cloud115_watch_dirs", "/云下载") or "/云下载")
         return ["/" + x.strip().strip("/") for x in raw.replace("\n", ",").split(",") if x.strip()]
+
+    def _cloud115_pairs(self) -> List[Tuple[PurePosixPath, PurePosixPath]]:
+        if not self._config.get("cloud115_paired"):
+            return []
+        pairs = {}
+        for index in range(1, _MAX_CLOUD_PAIRS + 1):
+            src = str(self._config.get(f"cloud115_pair_src_{index}") or "").strip()
+            dst = str(self._config.get(f"cloud115_pair_dst_{index}") or "").strip()
+            if not src and not dst:
+                continue
+            if not src or not dst:
+                raise ValueError(f"115 目录配对第 {index} 行：请同时填写待整理目录与入库目录")
+            try:
+                source, target = safe_cloud_path(src), safe_cloud_path(dst)
+            except ValueError as exc:
+                raise ValueError(f"115 目录配对第 {index} 行：请输入网盘内的绝对路径") from exc
+            if source == PurePosixPath("/") or target == PurePosixPath("/"):
+                raise ValueError(f"115 目录配对第 {index} 行：不能选择网盘根目录")
+            if source in pairs:
+                raise ValueError(f"115 目录配对第 {index} 行：待整理目录重复")
+            pairs[source] = target
+        if not pairs:
+            raise ValueError("已启用 115 目录配对，但没有填写任何配对；未扫描旧目录")
+        if any(target.is_relative_to(source) for target in pairs.values() for source in pairs):
+            raise ValueError("115 配对的入库目录不能位于任何待整理目录内，以免循环搬运")
+        return sorted(pairs.items(), key=lambda pair: len(pair[0].parts), reverse=True)
+
+    def _cloud115_pair_destination(self, source_path: str) -> Optional[str]:
+        if not self._config.get("cloud115_paired"):
+            return None
+        source = safe_cloud_path(source_path)
+        for root, target in self._cloud115_pairs():
+            if source.is_relative_to(root) and source != root:
+                return str(target)
+        raise TransferReview("源文件不在已配置的待整理目录下，未转移")
 
     def _cloud115_exclude_dirs(self) -> List[str]:
         raw = str(
@@ -675,7 +713,7 @@ class JavOrganizer(_PluginBase):
 
             with _U115_LOCK:
                 sc = StorageChain()
-                folder_path = self._validated_cloud_destination(folder_abs)
+                folder_path = self._validated_cloud_destination(folder_abs, allow_invalid_mapping=True)
                 operator = Cloud115Watcher.get_u115_oper(sc)
                 if not operator or not callable(getattr(operator, "get_item_strict", None)):
                     return {"success": False, "reason": "u115_strict_required"}
@@ -1203,9 +1241,15 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # 115 Transfer Watcher Service
     # ------------------------------------------------------------------
-    def _validated_cloud_destination(self, raw_path: str) -> PurePosixPath:
+    def _validated_cloud_destination(self, raw_path: str, *, allow_invalid_mapping: bool = False) -> PurePosixPath:
         target = safe_cloud_path(raw_path)
-        for raw_watch in self._cloud115_watch_dirs():
+        try:
+            watch_dirs = self._cloud115_watch_dirs()
+        except ValueError:
+            if not allow_invalid_mapping:
+                raise
+            watch_dirs = []  # Invalid pairs stop the watcher, not the independent qB rescue path.
+        for raw_watch in watch_dirs:
             watched = safe_cloud_path(raw_watch)
             if watched != PurePosixPath("/") and target.is_relative_to(watched):
                 raise TransferReview("115 目标目录位于监控目录内，已停止以免循环搬运")
@@ -1226,6 +1270,7 @@ class JavOrganizer(_PluginBase):
         parsed = parse_file(snapshot["path"], extra_context=parent.name if parent else "")
         if not parsed:
             return None
+        paired_target = self._cloud115_pair_destination(snapshot["path"])
         sub_matches = []
         if self._config.get("sub_enabled", True):
             for sub in subtitles:
@@ -1239,7 +1284,8 @@ class JavOrganizer(_PluginBase):
             self._watcher.mark_processed(key, snapshot["path"], "", "skipped_no_meta")
             return None
         folder, filename, _ = build_target_paths(
-            parsed=parsed, default_root=self._default_target_root(), raw_rules=self._routing_rules_text(),
+            parsed=parsed, default_root=paired_target or self._default_target_root(),
+            raw_rules="" if paired_target is not None else self._routing_rules_text(),
             preserve_suffix=bool(self._config.get("preserve_suffix", True)), meta=meta,
         )
         target_dir = self._validated_cloud_destination(folder)
@@ -1327,7 +1373,9 @@ class JavOrganizer(_PluginBase):
         try:
             path = safe_cloud_path(parent["path"])
             watch_dirs = {safe_cloud_path(p) for p in self._cloud115_watch_dirs()}
-            if path in watch_dirs or path.parent not in watch_dirs or path.parent == PurePosixPath("/"):
+            if any(root.is_relative_to(path) for root in watch_dirs) or (
+                path.parent not in watch_dirs or path.parent == PurePosixPath("/")
+            ):
                 return  # Never delete a watch root or any of its ancestors.
             with _U115_LOCK:
                 item = operator.get_item_strict(Path(str(path)))
@@ -1345,6 +1393,10 @@ class JavOrganizer(_PluginBase):
 
         summary = {"scanned": 0, "processed": 0, "errors": 0, "life_events": 0, "items": [], "review": []}
         try:
+            try:
+                watch_dirs = self._cloud115_watch_dirs()
+            except ValueError as exc:
+                return {**summary, "error": str(exc)}
             plans = self._watcher.pending_plans()
             chain = StorageChain()
             operator = Cloud115Watcher.get_u115_oper(chain)
@@ -1379,7 +1431,7 @@ class JavOrganizer(_PluginBase):
                     return summary
             try:
                 with _U115_LOCK:
-                    candidates = self._watcher.scan_watch_dirs(chain, self._cloud115_watch_dirs(), self._cloud115_exclude_dirs())
+                    candidates = self._watcher.scan_watch_dirs(chain, watch_dirs, self._cloud115_exclude_dirs())
                     self._last_115_full_scan = time.time()
             except Exception as exc:
                 logger.warn(f"[JavOrganizer] 115 目录扫描失败: {type(exc).__name__}")
@@ -2124,6 +2176,78 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # Vuetify UI Form & Detail Page
     # ------------------------------------------------------------------
+    @staticmethod
+    def _cloud115_pair_form() -> List[dict]:
+        nodes = [{
+            "component": "VRow", "content": [{
+                "component": "VCol", "props": {"cols": 12},
+                "content": [{
+                    "component": "VSwitch",
+                    "props": {
+                        "model": "cloud115_paired", "label": "按待整理目录指定入库目录",
+                        "hint": "打开后只监控下列配对，文件按对应目录入库；关闭则沿用旧的 115 监控配置。",
+                        "persistentHint": True,
+                    },
+                }],
+            }],
+        }]
+        for index in range(1, _MAX_CLOUD_PAIRS + 1):
+            columns = []
+            for key, label in (("src", "待整理目录"), ("dst", "入库目录")):
+                columns.append({
+                    "component": "VCol", "props": {"cols": 12, "md": 5},
+                    "content": [{
+                        "component": "VPathField",
+                        "props": {
+                            "model": f"cloud115_pair_{key}_{index}",
+                            "storage": "u115", "label": f"{index}. {label}",
+                        },
+                    }],
+                })
+            remove = (
+                f"function () {{ for (let i = {index}; i < {_MAX_CLOUD_PAIRS}; i++) {{ "
+                "model['cloud115_pair_src_' + i] = model['cloud115_pair_src_' + (i + 1)] || ''; "
+                "model['cloud115_pair_dst_' + i] = model['cloud115_pair_dst_' + (i + 1)] || ''; } "
+                f"model.cloud115_pair_src_{_MAX_CLOUD_PAIRS} = ''; "
+                f"model.cloud115_pair_dst_{_MAX_CLOUD_PAIRS} = ''; "
+                "model.cloud115_pair_rows = Math.max(1, Number(model.cloud115_pair_rows) - 1); }"
+            )
+            columns.append({
+                "component": "VCol", "props": {"cols": 12, "md": 2},
+                "content": [{
+                    "component": "VBtn", "props": {
+                        "type": "button", "variant": "text", "color": "error",
+                        "prependIcon": "mdi-delete-outline", "onClick": remove,
+                    },
+                    "text": "删除",
+                }],
+            })
+            nodes.append({
+                "component": "VRow",
+                "props": {"show": (
+                    f"cloud115_paired && (cloud115_pair_rows >= {index} "
+                    f"|| cloud115_pair_src_{index} || cloud115_pair_dst_{index})"
+                )},
+                "content": columns,
+            })
+        nodes.append({
+            "component": "VRow", "props": {"show": f"cloud115_paired && cloud115_pair_rows < {_MAX_CLOUD_PAIRS}"},
+            "content": [{
+                "component": "VCol", "props": {"cols": 12},
+                "content": [{
+                    "component": "VBtn", "props": {
+                        "type": "button", "variant": "tonal", "prependIcon": "mdi-plus",
+                        "onClick": (
+                            "function () { model.cloud115_pair_rows = "
+                            f"Math.min({_MAX_CLOUD_PAIRS}, (Number(model.cloud115_pair_rows) || 1) + 1); }}"
+                        ),
+                    },
+                    "text": "添加目录配对",
+                }],
+            }],
+        })
+        return nodes
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         return [
             {
@@ -2212,7 +2336,7 @@ class JavOrganizer(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 8, "show": "target_storage !== 'local' || cloud115_enabled"},
+                                "props": {"cols": 12, "md": 8, "show": "target_storage !== 'local' || (cloud115_enabled && !cloud115_paired)"},
                                 "content": [
                                     {
                                         "component": "VPathField",
@@ -2220,7 +2344,7 @@ class JavOrganizer(_PluginBase):
                                             "model": "target_115_root",
                                             "storage": "u115",
                                             "label": "115 默认上传目录（分流兜底）",
-                                            "hint": "同时用于独立的 115 转存监控。qB 走本地时不会使用此目录。",
+                                            "hint": "用于 qB 的 115 入库，也用于未启用目录配对的 115 转存。",
                                             "persistentHint": True,
                                         },
                                     }
@@ -2247,7 +2371,7 @@ class JavOrganizer(_PluginBase):
                     },
                     {
                         "component": "VRow",
-                        "props": {"show": "target_storage !== 'local' || cloud115_enabled"},
+                        "props": {"show": "target_storage !== 'local' || (cloud115_enabled && !cloud115_paired)"},
                         "content": [
                             {
                                 "component": "VCol",
@@ -2578,12 +2702,13 @@ class JavOrganizer(_PluginBase):
                             },
                         ],
                     },
+                    *self._cloud115_pair_form(),
                     {
                         "component": "VRow",
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12, "md": 6, "show": "!cloud115_paired"},
                                 "content": [
                                     {
                                         "component": "VPathField",
@@ -2612,6 +2737,19 @@ class JavOrganizer(_PluginBase):
                     },
                     {
                         "component": "VRow",
+                        "content": [{
+                            "component": "VCol", "props": {"cols": 12},
+                            "content": [
+                                {"component": "VBtn", "props": {
+                                    "to": "/setting?tab=directory", "target": "_blank", "rel": "noopener",
+                                    "prependIcon": "mdi-qrcode-scan", "variant": "tonal",
+                                }, "text": "打开 MP 的 115 扫码授权"},
+                                {"component": "p", "text": "在新页的「存储」添加或打开 115 网盘，再按 MoviePilot 的提示扫码。完成后返回插件即可；无需填写生活事件 Cookie。"},
+                            ],
+                        }],
+                    },
+                    {
+                        "component": "VRow",
                         "content": [
                             {
                                 "component": "VCol",
@@ -2621,7 +2759,7 @@ class JavOrganizer(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "cloud115_cookie",
-                                            "label": "115 Cookie（可选，填则优先监听 115 生活事件）",
+                                            "label": "115 生活事件 Cookie（可选，与扫码授权分开）",
                                             "type": "password",
                                             "autocomplete": "new-password",
                                             "placeholder": "CID=xxx; KID=xxx; SEID=xxx; UID=xxx",
@@ -2804,6 +2942,10 @@ class JavOrganizer(_PluginBase):
             "sub_auto_badge": True,
             "local_sub_dir": "",
             "cloud115_enabled": False,
+            "cloud115_paired": False,
+            "cloud115_pair_rows": 1,
+            **{f"cloud115_pair_{key}_{i}": ""
+               for i in range(1, _MAX_CLOUD_PAIRS + 1) for key in ("src", "dst")},
             "cloud115_mode": "copy",
             "cloud115_interval": 3,
             "cloud115_clean_empty": False,
@@ -2835,6 +2977,13 @@ class JavOrganizer(_PluginBase):
         pending = self._watcher.pending_plans() if self._watcher else []
         review = [plan for plan in pending if plan.get("last_error")]
         alerts = []
+        try:
+            self._cloud115_pairs()
+        except ValueError as exc:
+            alerts.append({
+                "component": "VAlert", "props": {"type": "warning", "variant": "tonal"},
+                "text": str(exc),
+            })
         if review:
             alerts.append({
                 "component": "VAlert", "props": {"type": "warning", "variant": "tonal"},
