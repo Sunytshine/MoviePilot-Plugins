@@ -1,16 +1,18 @@
 """115 Cloud transfer monitor (115 Life Events + MP u115 OpenAPI incremental snapshot) & cloud organizer."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
 from .parser import is_video_file, parse_file
 from .subtitles import SUB_EXTS
+from .verified_transfer import match_subtitle, safe_cloud_path
 
 LIFE_HISTORY_URL = "https://life.115.com/api/1.0/web/1.0/life/life_list"
 
@@ -44,6 +46,13 @@ class Cloud115Watcher:
                 )
                 """
             )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS cloud115_plans (
+                    file_key TEXT PRIMARY KEY,
+                    plan TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )"""
+            )
             conn.commit()
 
     def is_processed(self, file_key: str) -> bool:
@@ -60,6 +69,27 @@ class Cloud115Watcher:
                 (file_key, src_path, dest_path, status, int(time.time())),
             )
             conn.commit()
+
+    def save_plan(self, plan: Dict[str, Any]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO cloud115_plans (file_key, plan, updated_at) VALUES (?, ?, ?)",
+                (plan["key"], json.dumps(plan, ensure_ascii=False), int(time.time())),
+            )
+
+    def pending_plans(self) -> List[Dict[str, Any]]:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            rows = conn.execute("SELECT plan FROM cloud115_plans ORDER BY updated_at, file_key").fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def finish_plan(self, plan: Dict[str, Any]) -> None:
+        video = plan["steps"][0]
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO cloud115_processed VALUES (?, ?, ?, 'done', ?)",
+                (plan["key"], video["source"]["path"], video["target"], int(time.time())),
+            )
+            conn.execute("DELETE FROM cloud115_plans WHERE file_key = ?", (plan["key"],))
 
     def _get_state(self, key: str, default: str = "") -> str:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -127,37 +157,10 @@ class Cloud115Watcher:
 
     @staticmethod
     def ensure_u115_folder(storagechain: Any, folder_path: str) -> Optional[Any]:
-        """Recursively resolve or create a directory on u115 via StorageChain."""
-        from app.schemas import FileItem  # type: ignore
-
-        clean = "/" + folder_path.strip().strip("/")
-        existing = storagechain.get_item(FileItem(storage="u115", path=clean + "/"))
-        if existing:
-            return existing
-        existing = storagechain.get_item(FileItem(storage="u115", path=clean))
-        if existing:
-            return existing
-
-        parts = [p for p in clean.split("/") if p]
-        cur_path = "/"
-        cur_item = FileItem(storage="u115", path="/", fileid="0", type="dir")
-        for part in parts:
-            next_path = f"{cur_path.rstrip('/')}/{part}"
-            found = storagechain.get_item(FileItem(storage="u115", path=next_path + "/")) or storagechain.get_item(
-                FileItem(storage="u115", path=next_path)
-            )
-            if found:
-                cur_item = found
-                cur_path = next_path
-            else:
-                if not cur_item:
-                    return None
-                created = storagechain.create_folder(cur_item, part)
-                if not created:
-                    return None
-                cur_item = created
-                cur_path = next_path
-        return cur_item
+        """Use MoviePilot's directory provider; do not turn query errors into mkdir."""
+        clean = str(safe_cloud_path("/" + folder_path.strip().strip("/")))
+        found = storagechain.get_folder("u115", Path(clean))
+        return found if found and found.type == "dir" else None
 
     @staticmethod
     def get_u115_oper(storagechain: Any) -> Optional[Any]:
@@ -195,6 +198,24 @@ class Cloud115Watcher:
 
         exclude_set = {e.strip().lower() for e in exclude_dirs if e.strip()}
         candidates: List[Tuple[Any, List[Any], Optional[Any]]] = []
+        current_plans = {plan["key"] for plan in self.pending_plans()}
+        seen = set(current_plans)
+
+        def add_video(video, subs, parent):
+            fkey = f"u115:{video.fileid or video.path}"
+            if fkey in seen or self.is_processed(fkey):
+                return
+            if not parse_file(video.path, extra_context=parent.name if parent else ""):
+                return
+            seen.add(fkey)
+            matches = []
+            for sub in subs:
+                try:
+                    if match_subtitle(video.path, sub.path) is not None:
+                        matches.append(sub)
+                except ValueError:
+                    continue
+            candidates.append((video, matches, parent))
 
         for raw_dir in watch_dirs:
             wdir = "/" + raw_dir.strip().strip("/")
@@ -213,11 +234,7 @@ class Cloud115Watcher:
                 if entry.type == "file":
                     if not is_video_file(entry.name):
                         continue
-                    fkey = f"u115:{entry.fileid or entry.path}"
-                    if self.is_processed(fkey):
-                        continue
-                    if parse_file(entry.path):
-                        candidates.append((entry, top_subs, None))
+                    add_video(entry, top_subs, None)
                 elif entry.type == "dir":
                     dname = (entry.name or "").strip().lower()
                     if dname in exclude_set or dname.startswith("."):
@@ -229,9 +246,5 @@ class Cloud115Watcher:
                     for sf in sub_entries:
                         if sf.type != "file" or not is_video_file(sf.name):
                             continue
-                        fkey = f"u115:{sf.fileid or sf.path}"
-                        if self.is_processed(fkey):
-                            continue
-                        if parse_file(sf.path, extra_context=entry.name):
-                            candidates.append((sf, sub_subs, entry))
+                        add_video(sf, sub_subs, entry)
         return candidates
