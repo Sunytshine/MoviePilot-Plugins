@@ -20,12 +20,13 @@
     "name": "成人电影刮削整理",
     "description": "qB 与 115 双入口整理、多源刮削与翻译、字幕同步、封面角标及 OneSTRM / Emby 联动。",
     "labels": "整理,刮削,115",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "mdi-movie-open-star",
     "author": "JavOrganizer",
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
     "level": 1,
     "history": {
+      "v1.0.1": "qB 下载目录与入库目录使用 MoviePilot 原生目录选择器；支持本地或 115 入库，配置页面不再主动探测 115 预设目录。",
       "v1.0.0": "加入 MoviePilot V3 插件市场。保留 qB / 115 整理与多源刮削；115 监控、镜像写入和 qB 删种清理默认关闭。"
     }
   }
