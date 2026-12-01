@@ -25,7 +25,7 @@ _STATE_LOCK = threading.RLock()
 class CustomSiteLogin(_PluginBase):
     plugin_name = '自定义网站自动登录'
     plugin_desc = '集中管理自定义网站登录、每日奖励与分站点日志，支持 CookieCloud 和手动账号 Cookie。'
-    plugin_version = '1.8.1'
+    plugin_version = '1.8.2'
     plugin_author = 'Sunytshine'
     author_url = 'https://github.com/Sunytshine'
     plugin_icon = 'mdi-web-check'
@@ -110,15 +110,18 @@ class CustomSiteLogin(_PluginBase):
                 if credential['uid'] or credential['cookie']:
                     try:
                         mode = config.get(site_id + '_source_mode', 'mp')
-                        self._apply_site_credential(
+                        saved_uid = self._apply_site_credential(
                             site_id, credential['uid'], credential['cookie'], mode)
                         self.save_data(site_id + '_manual_update_status_v1', {
                             'success': True,
                             'message': core.SITES[site_id]['name'] +
-                            (' 手动 UID/Cookie 已写入私密配置' if mode == 'manual'
+                            (' 手动 Cookie 已保存；可在「查看数据 → Chiphell」读取 UID'
+                             if mode == 'manual' and site_id == 'chiphell' and not saved_uid
+                             else ' 手动 UID/Cookie 已写入私密配置' if mode == 'manual'
                              else ' UID 已保存，将使用 MP CookieCloud'),
                             'at': core.display_time(self._now().isoformat())})
-                        self._pending_save_runs.append(('site', site_id))
+                        if not (site_id == 'chiphell' and mode == 'manual' and not saved_uid):
+                            self._pending_save_runs.append(('site', site_id))
                     except ValueError as exc:
                         self.save_data(site_id + '_manual_update_status_v1', {
                             'success': False, 'message': str(exc),
@@ -202,6 +205,7 @@ class CustomSiteLogin(_PluginBase):
         with _STATE_LOCK:
             self._enabled = False
             self._generation = getattr(self, '_generation', 0) + 1
+            self._chiphell_profile_result = None
 
     @staticmethod
     def _now():
@@ -235,7 +239,7 @@ class CustomSiteLogin(_PluginBase):
             self.save_data(dest, value)
         self.save_data('migration_v1', {'completed_at': core.display_time(self._now().isoformat()), 'sites': list(core.SITES)})
 
-    def _source_specs(self, site_id):
+    def _source_specs(self, site_id, *, profile_probe=False):
         mode = 'manual' if site_id == 'sehuatang' else self._source_modes.get(site_id, 'mp')
         private = self._private_path()
         data = json.loads(private.read_text()) if private.exists() else {}
@@ -243,7 +247,7 @@ class CustomSiteLogin(_PluginBase):
         uid = str(site_private.get('expected_uid') or '').strip()
         valid_uid = uid.isdigit() and uid != '0' and uid == self._uids.get(site_id)
         if mode == 'manual':
-            if not valid_uid:
+            if not valid_uid and not (site_id == 'chiphell' and profile_probe):
                 raise ValueError('manual source requires an account UID')
             cookie = str(site_private.get('manual_cookie') or '').strip()
             accounts.parse_site_cookie(cookie, site_id)
@@ -416,6 +420,52 @@ class CustomSiteLogin(_PluginBase):
         selected = result.pop('_candidate_index', None)
         return result, status, candidates[selected] if selected is not None else None
 
+    def _read_chiphell_profile(self):
+        """One explicit profile lookup. Never changes bindings, credentials, or task history."""
+        site_id = 'chiphell'
+        lock = _LOCKS[site_id]
+        if not lock.acquire(blocking=False):
+            return {'success': False, 'message': 'Chiphell 正在执行任务，请稍后再读取'}
+        try:
+            with _STATE_LOCK:
+                generation = self._generation
+                self._chiphell_profile_result = None
+                mode = self._source_modes[site_id]
+                use_proxy = self._proxies[site_id]
+            cancelled = lambda: self._generation != generation
+            proxy = get_runtime_setting('PROXY_HOST') if use_proxy else None
+            if use_proxy and not proxy:
+                display = {'ok': False, 'message': '已为 Chiphell 开启代理，但 MoviePilot 未配置代理地址'}
+            else:
+                try:
+                    uid, specs = self._source_specs(site_id, profile_probe=True)
+                    candidates, errors = self._load_site_candidates(site_id, specs, self._now())
+
+                    def run(rows):
+                        return core.check_chiphell_profile(rows, uid, should_stop=cancelled,
+                                                          proxies={'http': proxy, 'https': proxy} if proxy else None)
+
+                    if mode == 'mp':
+                        result, refresh, _ = self._check_chiphell_cookiecloud(candidates, uid, self._now(), run, cancelled)
+                    else:
+                        result, refresh = run(candidates), {}
+                    if result.get('logged_in'):
+                        display = {'ok': True, 'message': f'已读取 UID：{result["uid"]}（{result["source_label"]}）'}
+                    else:
+                        display = {'ok': False, 'message': self._details(dict(result, source_errors=errors,
+                                                                             cookiecloud_refresh=refresh))}
+                        if display['message'] == '无额外错误':
+                            display['message'] = '没有可用于访问个人主页的 Chiphell Cookie'
+                except Exception:
+                    display = {'ok': False, 'message': '无法读取 Chiphell 凭据，请先保存所选的 Cookie 来源'}
+            with _STATE_LOCK:
+                if cancelled():
+                    return {'success': False, 'message': '设置已变更，请重新读取'}
+                self._chiphell_profile_result = display
+            return {'success': True, 'message': '', 'data': display}
+        finally:
+            lock.release()
+
     def _prepare_private_storage(self):
         """Set permissions for the plugin's private credential storage."""
         private = self._private_path()
@@ -493,12 +543,10 @@ class CustomSiteLogin(_PluginBase):
             raise ValueError('登录来源必须为 MP CookieCloud 或手动 Cookie')
         uid = str(uid or '').strip()
         cookie = str(cookie or '').strip()
-        if mode == 'manual' and (not uid.isdigit() or uid == '0'):
+        if mode == 'manual' and site_id != 'chiphell' and (not uid.isdigit() or uid == '0'):
             raise ValueError('手动 Cookie 模式必须填写正确的数字 UID')
-        if mode == 'mp' and uid and (not uid.isdigit() or uid == '0'):
+        if uid and (not uid.isdigit() or uid == '0'):
             raise ValueError('UID 留空可自动识别；手动填写时必须是正确的数字 UID')
-        if mode == 'manual':
-            accounts.parse_site_cookie(cookie, site_id)
         try:
             private = self._private_path()
             data = json.loads(private.read_text()) if private.exists() else {}
@@ -507,6 +555,10 @@ class CustomSiteLogin(_PluginBase):
         data.setdefault('mac', {'key': '', 'password': ''})
         sites = data.setdefault('sites', {})
         site = sites.setdefault(site_id, {})
+        if mode == 'manual':
+            if site_id == 'chiphell' and not cookie:
+                cookie = str(site.get('manual_cookie') or '')
+            accounts.parse_site_cookie(cookie, site_id)
         if uid:
             if site_id == 'chiphell' and uid != str(site.get('expected_uid') or ''):
                 site.pop('cookiecloud_verified', None)
@@ -514,6 +566,7 @@ class CustomSiteLogin(_PluginBase):
         if mode == 'manual':
             site['manual_cookie'] = cookie
         self._write_private(data)
+        return site.get('expected_uid')
 
     def _bind_discovered_uid(self, site_id, uid):
         """Persist an identity proven by the authenticated site response."""
@@ -873,6 +926,8 @@ class CustomSiteLogin(_PluginBase):
         with _STATE_LOCK:
             if not self._enabled or site_id not in self._sites:
                 return {'success': False, 'message': '插件或站点未启用'}
+            if site_id == 'chiphell' and self._source_modes.get(site_id) == 'manual' and not self._uids.get(site_id):
+                return {'success': False, 'message': '请先在查看数据中读取 Chiphell UID，再保存到插件设置'}
             generation = self._generation
         lock = _LOCKS[site_id]
         if not lock.acquire(blocking=False):
@@ -1173,6 +1228,8 @@ class CustomSiteLogin(_PluginBase):
     def retry_chiphell(self):
         if not (self.get_state() and 'chiphell' in self._sites):return {'success':True,'data':{'skipped':True,'reason':'disabled'}}
         now=self._now();state=self.get_data('chiphell_retry_v1') or {};uid=self._uids.get('chiphell')
+        if self._source_modes.get('chiphell') == 'manual' and not uid:
+            return {'success': True, 'data': {'skipped': True, 'reason': 'uid_required'}}
         if core.done_today(self.get_data('chiphell_success_v1'),now,uid):return {'success':True,'data':{'skipped':True,'reason':'already_done'}}
         if state.get('day')!=now.date().isoformat() or state.get('uid')!=uid:
             records=self._chiphell_reward_records()
@@ -1517,6 +1574,8 @@ class CustomSiteLogin(_PluginBase):
         jobs = []
         scheduled_sites = []
         for key in self._sites:
+            if key == 'chiphell' and self._source_modes.get(key) == 'manual' and not self._uids.get(key):
+                continue
             if (key == 'sehuatang'
                     and not any(account.get('enabled') for account in self._sehuatang_accounts)
                     and self._uids.get('sehuatang') in (None, '0')):
@@ -1556,7 +1615,7 @@ class CustomSiteLogin(_PluginBase):
             catchup_changed = True
         if catchup_changed:
             self.save_data('startup_catchup_v1', catchup)
-        if ('chiphell' in self._sites or 'dian115' in self._sites
+        if ('chiphell' in scheduled_sites or 'dian115' in self._sites
                 or (self._checkin_enabled and 'sehuatang' in self._sites)):
             jobs.append({
                 'id': 'site_retry_checks',
@@ -1716,6 +1775,8 @@ class CustomSiteLogin(_PluginBase):
             state.update(site_id='', account_id='', section='overview')
         with _STATE_LOCK:
             self.save_data('view_v1', state)
+        if state['site_id'] == 'chiphell' and selection.get('action') == 'read_chiphell_profile':
+            return self._read_chiphell_profile()
         return {'success': True, 'message': '', 'data': state}
 
     def get_form(self):
@@ -1727,6 +1788,7 @@ class CustomSiteLogin(_PluginBase):
     @staticmethod
     def _details(row):
         labels = {'confirmed': '奖励已确认', 'unconfirmed': '已登录，奖励未确认', 'account_not_verified': '站点未确认登录，Cookie 可能已失效',
+                  'profile_not_verified': '个人资料页未返回可核对的登录 UID，请检查 Cookie 是否有效',
                   'uid_mismatch': '站点返回的 UID 与绑定账号不符',
                   'snapshot_missing': '未收到本地 CookieCloud 快照',
                   'chiphell_no_cookies': '快照里没有未过期的 Chiphell Cookie',

@@ -136,6 +136,43 @@ class _ResponseRejected(RuntimeError):
     pass
 
 
+def _site_session(session, origin, cookies, proxies):
+    session.trust_env = False
+    session.proxies.update(proxies or {})
+    session.headers.update({'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
+                            'Accept-Language': 'zh-CN,zh;q=0.9', 'Referer': origin})
+    for c in cookies:
+        session.cookies.set(c['name'], c['value'], domain=c['domain'], path=c.get('path') or '/', secure=bool(c.get('secure')))
+
+
+def check_chiphell_profile(candidates, expected_uid, *, session_factory=requests.Session, should_stop=lambda: False, proxies=None):
+    attempts = []
+    for index, candidate in enumerate(candidates):
+        if should_stop():
+            return {'status': 'cancelled', 'attempts': attempts}
+        try:
+            with session_factory() as session:
+                _site_session(session, chiphell.ORIGIN, candidate['cookies'], proxies)
+                response = session.get(chiphell.ORIGIN + chiphell.OWN_PROFILE_PATH, timeout=(5, 10), allow_redirects=False)
+                if should_stop():
+                    return {'status': 'cancelled', 'attempts': attempts}
+                if response.status_code != 200:
+                    reason = f'HTTP_{response.status_code}'
+                elif len(response.content) > 2 * 1024 * 1024:
+                    reason = 'ResponseTooLarge'
+                elif not (uid := chiphell.parse_own_profile_uid(response.content)):
+                    reason = 'profile_not_verified'
+                elif expected_uid and uid != expected_uid:
+                    reason = 'uid_mismatch'
+                else:
+                    return {'status': 'profile_verified', 'logged_in': True, 'uid': uid,
+                            'source_label': candidate['label'], 'attempts': attempts, '_candidate_index': index}
+        except Exception as exc:
+            reason = type(exc).__name__
+        attempts.append({'source': candidate['label'], 'status': reason})
+    return {'status': 'failed', 'attempts': attempts}
+
+
 def run_check(site_id, candidates, expected_uid, now, previous=None, session_factory=requests.Session,
               should_stop=None, clock=None, proxies=None):
     adapter = SITES[site_id]["adapter"]
@@ -171,12 +208,7 @@ def run_check(site_id, candidates, expected_uid, now, previous=None, session_fac
         try:
             check_running()
             with session_factory() as session:
-                session.trust_env = False
-                session.proxies.update(proxies or {})
-                session.headers.update({'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
-                                        'Accept-Language': 'zh-CN,zh;q=0.9', 'Referer': origin})
-                for c in candidate['cookies']:
-                    session.cookies.set(c['name'], c['value'], domain=c['domain'], path=c.get('path') or '/', secure=bool(c.get('secure')))
+                _site_session(session, origin, candidate['cookies'], proxies)
                 pages = []
                 for path in paths:
                     check_running()

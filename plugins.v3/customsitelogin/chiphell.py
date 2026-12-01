@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, parse_qs
 from lxml import html
 
 ORIGIN = 'https://www.chiphell.com/'
+OWN_PROFILE_PATH = 'home.php?mod=space&do=profile'
 PATHS = ('forum.php', 'home.php?mod=spacecp&ac=credit&op=base',
          'home.php?mod=spacecp&ac=credit&op=log&suboperation=creditrulelog',
          'home.php?mod=spacecp&ac=credit&op=log')
@@ -18,6 +19,8 @@ def has_auth_cookie(cookies):
 def profile_uid(href):
     try:
         url = urlsplit(href or '')
+        if url.scheme and url.scheme != 'https':
+            return None
         if url.netloc and url.hostname not in ('chiphell.com', 'www.chiphell.com'):
             return None
         pretty = re.fullmatch(r'/?space-uid-([1-9]\d*)\.html', url.path)
@@ -36,6 +39,31 @@ def profile_uid(href):
 
 def clean(node):
     return ' '.join(node.text_content().split())
+
+
+def parse_own_profile_uid(body):
+    """Match the profile's UID against the signed-in header on the same page."""
+    document = html.fromstring(body.decode('utf-8', 'replace'))
+    scripts = ' '.join(document.xpath('//script/text()'))
+    script_uids = set(re.findall(r'\bdiscuz_uid\s*=\s*[\'\"]?(\d+)', scripts))
+    header_uids = set()
+    for header in document.xpath('//*[@id="um"]'):
+        links = header.xpath('.//a[@href]')
+        if any(re.match(r'^(?:https://(?:www\.)?chiphell\.com/|/)?member\.php\?',
+                        a.get('href')) and re.search(r'[?&]action=logout(?:&|$)', a.get('href')) for a in links):
+            header_uids.update(uid for a in links if (uid := profile_uid(a.get('href'))))
+    if len(header_uids) != 1 or script_uids and script_uids != header_uids:
+        return None
+    profile_uids = set()
+    sections = document.xpath('//*[contains(concat(" ",normalize-space(@class)," "), " u_profile ")]')
+    for section in sections:
+        for node in section.xpath('.//span[contains(concat(" ",normalize-space(@class)," "), " xw0 ")]'):
+            match = re.match(r'^\(?\s*UID\s*[:：]\s*([1-9][0-9]*)\b', clean(node), re.IGNORECASE)
+            if match:
+                profile_uids.add(match[1])
+    if sections and not profile_uids:
+        profile_uids = {uid for href in document.xpath('//*[@id="pt"]//a/@href') if (uid := profile_uid(href))}
+    return next(iter(profile_uids)) if profile_uids == header_uids else None
 
 
 def parse_page(body):

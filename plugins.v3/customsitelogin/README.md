@@ -2,6 +2,12 @@
 
 MoviePilot V3 插件：管理色花堂多账号、Chiphell 每日奖励和颠影签到/转盘。
 
+## v1.8.2
+
+在「查看数据 → Chiphell → 从个人主页读取 UID」，可以用已保存的 Cookie 来源查询当前账号的 UID。插件会对照资料页与登录账号，已有绑定但不一致时会提示。查询不会更新凭据、修改绑定或提交签到。
+
+首次使用手动 Cookie 时，可以先不填 UID；读取后，回到插件设置填入 UID 并保存，无需再粘贴同一份 Cookie。未绑定 UID 的手动模式不会安排自动任务。
+
 ## v1.8.1
 
 - Chiphell 默认读取 MoviePilot CookieCloud。已手动选择 Cookie 的用户可以在插件设置中切换来源。

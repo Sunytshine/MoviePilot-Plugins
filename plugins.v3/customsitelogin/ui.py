@@ -263,6 +263,7 @@ def form(plugin):
             style='margin-bottom:16px;')
 
     def site_credential_panel(site_id, cookie_hint):
+        chiphell = site_id == 'chiphell'
         status = plugin.get_data(site_id + '_manual_update_status_v1') or {}
         feedback = note(
             str(status.get('message') or '') +
@@ -277,14 +278,15 @@ def form(plugin):
                      variant='outlined', density='comfortable',
                      **{'hide-details':True}, style='margin-bottom:16px;'),
                 node('VRow', content=[
-                    col(field(site_id + '_manual_uid', '数字 UID（MP 来源可留空）', autocomplete='off',
-                              hint='MP CookieCloud 模式可留空，首次登录成功后从站点响应自动识别并绑定；手动 Cookie 模式必须填写。')),
+                    col(field(site_id + '_manual_uid', '数字 UID' if chiphell else '数字 UID（MP 来源可留空）', autocomplete='off',
+                              hint=('不知道 UID 可先留空并保存 Cookie，再到「查看数据 → Chiphell」从个人主页读取。'
+                                    if chiphell else 'MP CookieCloud 模式可留空，首次登录成功后从站点响应自动识别并绑定；手动 Cookie 模式必须填写。'))),
                     col(field(site_id + '_manual_cookie', '完整 Cookie（手动模式必填）',
                               type='password', autocomplete='new-password', hint=cookie_hint)),
                 ]),
-                note('保存后凭据只写入私密 sources.json；总开关开启且站点已选中时，约 5 秒后自动执行一次。'),
+                note('保存后凭据只写入私密 sources.json。' + ('手动 Cookie 尚未绑定 UID 时，不会自动执行。' if chiphell else '总开关开启且站点已选中时，约 5 秒后自动执行一次。')),
                 *([note('默认从 MoviePilot CookieCloud 读取。已绑定 UID 时只接受该账号；旧登录态失效后，只有同 UID 的新 Cookie 验证成功才会替换。手动模式单独保存。')]
-                  if site_id == 'chiphell' else []),
+                  if chiphell else []),
                 feedback,
             ]),
         ], value=site_id + '-credential')], style='margin-bottom:16px;')
@@ -475,6 +477,14 @@ def page(plugin):
         children += [node('div',content=[back,node('h2',text=page_title,style='font-size:20px;margin:0;'),badge(item['label'],item['status'])],style='display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:8px 0 18px;'),
                      node('div',text=f'最近有效余额：积分 {balance.get("total", "—")} · {spec["currency"]} {balance.get(spec["balance_field"], "—")}（{balance.get("day", "暂无记录")}）',style=MUTED+'margin:0 0 14px;'),
                      node('div',content=[button('每日变化',base_params(view,section='daily',page=1,day='',record_id=''),active=view['section']=='daily',icon='mdi-chart-timeline-variant'),button('执行日志',base_params(view,section='runs',page=1,day='',record_id=''),active=view['section']=='runs',icon='mdi-format-list-bulleted')],style='display:flex;gap:8px;border-bottom:1px solid rgba(var(--v-theme-on-surface),.12);padding:0 0 12px;margin-bottom:12px;'),filters(view)]
+        if item['id'] == 'chiphell':
+            lookup = getattr(plugin, '_chiphell_profile_result', None)
+            controls = [button('从个人主页读取 UID', base_params(view, action='read_chiphell_profile'),
+                               icon='mdi-account-search-outline', variant='tonal')]
+            if lookup:
+                controls.append(node('span', text=lookup['message'],
+                                     style='user-select:text;color:'+COLORS['success' if lookup['ok'] else 'failed']+';'))
+            children.append(node('div', content=controls, style='display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 16px;'))
         if item['id'] in ('chiphell','sehuatang'):
             budget_key=(f'sehuatang_account_{selected_account["id"]}_retry_v1'
                         if selected_account else item['id']+'_retry_v1')
