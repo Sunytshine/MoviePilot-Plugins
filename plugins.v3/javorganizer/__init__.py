@@ -57,7 +57,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -2344,9 +2344,9 @@ class JavOrganizer(_PluginBase):
     def _config_layout(sections: Dict[str, List[dict]]) -> List[dict]:
         """Compose the native MoviePilot form without a separate frontend bundle."""
         categories = (
-            ("general", "基础设置", "mdi-tune-variant", "插件开关、命名规则、本地镜像与网络代理。"),
-            ("qb", "qB 入库", "mdi-folder-move-outline", "配置本地下载入口、入库位置，以及 115 默认目录和分流。"),
-            ("cloud", "115 网盘", "mdi-cloud-outline", "设置转存监控、目录配对和手动 Cookie。未使用目录配对时，默认上传目录与分流规则见「qB 入库」。"),
+            ("general", "基础设置", "mdi-tune-variant", "插件开关、本地镜像、网络代理与 115 设置。"),
+            ("qb", "qB 入库", "mdi-folder-move-outline", "配置本地下载入口、入库位置和分流规则。115 默认上传目录见「基础设置」。"),
+            ("cloud", "115 网盘", "mdi-cloud-outline", "设置转存监控和目录配对。115 默认上传目录与 Cookie 见「基础设置」，分流规则见「qB 入库」。"),
             ("naming", "输出命名", "mdi-format-letter-case", "设置整理后的相对目录、媒体标题、视频和图片命名。不会重命名已入库的文件。"),
             ("metadata", "刮削与翻译", "mdi-translate", "设置可选数据源、AI 服务和简介翻译策略。"),
             ("artwork", "封面与字幕", "mdi-image-multiple-outline", "设置封面角标、预览样式和字幕来源。"),
@@ -2451,6 +2451,31 @@ class JavOrganizer(_PluginBase):
                         },
                     ],
                 },
+                {"component": "VDivider", "props": {"class": "my-4"}},
+                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold mb-3"}, "text": "115 网盘"},
+                {
+                    "component": "VTextField",
+                    "props": {
+                        "model": "cloud115_cookie",
+                        "label": "115 生活事件 Cookie（手动填写，可选）",
+                        "type": "password",
+                        "autocomplete": "new-password",
+                        "placeholder": "CID=xxx; KID=xxx; SEID=xxx; UID=xxx",
+                        "hint": "仅用于检测新增事件；留空仍可定时扫描。此 Cookie 不替代 MP 的 115 存储授权。",
+                        "persistentHint": True,
+                        "class": "mb-4",
+                    },
+                },
+                {
+                    "component": "VPathField",
+                    "props": {
+                        "model": "target_115_root",
+                        "storage": "u115",
+                        "label": "115 默认上传目录（分流兜底）",
+                        "hint": "使用 MP 已配置的 115 存储。无需开启转存监控即可浏览；选中的目录用于 qB 的 115 入库及未配对时的转存。",
+                        "persistentHint": True,
+                    },
+                },
             ],
             "qb": [
                 {
@@ -2491,22 +2516,6 @@ class JavOrganizer(_PluginBase):
                                             {"title": "115 网盘", "value": "u115"},
                                             {"title": "本地存储", "value": "local"},
                                         ],
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 8, "show": "target_storage !== 'local' || (cloud115_enabled && !cloud115_paired)"},
-                            "content": [
-                                {
-                                    "component": "VPathField",
-                                    "props": {
-                                        "model": "target_115_root",
-                                        "storage": "u115",
-                                        "label": "115 默认上传目录（分流兜底）",
-                                        "hint": "用于 qB 的 115 入库，也用于未启用目录配对的 115 转存。",
-                                        "persistentHint": True,
                                     },
                                 }
                             ],
@@ -2621,29 +2630,6 @@ class JavOrganizer(_PluginBase):
                                     "props": {
                                         "model": "cloud115_exclude_dirs",
                                         "label": "115 监控排除子目录（逗号分隔）",
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "cloud115_cookie",
-                                        "label": "115 生活事件 Cookie（手动填写，可选）",
-                                        "type": "password",
-                                        "autocomplete": "new-password",
-                                        "placeholder": "CID=xxx; KID=xxx; SEID=xxx; UID=xxx",
-                                        "hint": "仅用于检测新增事件；留空仍可定时扫描。网盘浏览和整理仍使用 MP 已配置的 115 存储。",
-                                        "persistentHint": True,
                                     },
                                 }
                             ],
