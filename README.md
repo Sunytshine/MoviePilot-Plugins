@@ -24,7 +24,7 @@ environment:
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
 | [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [JavOrganizer](plugins.v3/javorganizer) | v1.2.0 | 115 云下载、NGi 风格命名分类、ThePornDB 刮削与 AI 模型读取 |
+| [JavOrganizer](plugins.v3/javorganizer) | v1.2.1 | 115 云下载、NGi 风格命名分类、FC2 官方与 ThePornDB 备用刮削、AI 模型读取 |
 
 ## 目录结构
 
