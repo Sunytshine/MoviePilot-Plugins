@@ -16,5 +16,20 @@
       "v1.8.0": "修复 MoviePilot 自带 numpy 2.5.2 与插件精确版本要求冲突；查看数据窗口增加可复制的安装、升级和备份帮助，已有凭据由用户手动转移。",
       "v1.7.9": "私密 Cookie/UID 配置使用 MoviePilot 插件专属数据目录；补充插件库安装、升级、备份与安全说明。"
     }
+  },
+  "JavOrganizer": {
+    "name": "JavOrganizer",
+    "description": "115 云下载与 qB 自动整理：NGi 风格命名分类、ThePornDB 多源刮削、AI 翻译及 NFO/封面生成。",
+    "labels": "115,整理,刮削,命名,ThePornDB",
+    "version": "1.2.0",
+    "icon": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png",
+    "author": "wei9527633 / Sunytshine",
+    "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
+    "level": 1,
+    "system_version": ">=3.2.6,<4",
+    "history": {
+      "v1.2.0": "目录下拉仅保留云下载；支持读取当前 AI 模型、NGi 风格命名与分类规则，并增加 ThePornDB API Key 刮削源。"
+    }
   }
 }
+
