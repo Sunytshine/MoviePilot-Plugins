@@ -45,8 +45,11 @@ from .parser import is_video_file, parse_file
 from .router import DEFAULT_ROUTING_RULES, DEFAULT_TARGET_ROOT, build_target_paths
 from .scrapers import ScraperEngine
 from .subtitles import SubtitleFinder
-from .translator import DEFAULT_GEMINI_MODEL, Translator
-from .verified_transfer import TransferReview, advance_step, match_subtitle, safe_cloud_path, source_snapshot
+from .translator import ModelListError, Translator, list_provider_models, provider_settings
+from .verified_transfer import (
+    Cloud115Unavailable, TransferConflict, TransferReview, advance_step, is_storage_query_error, match_subtitle,
+    probe_transfer, safe_cloud_path, source_snapshot,
+)
 
 _POST_LOCK = threading.Lock()
 _U115_LOCK = threading.RLock()
@@ -57,7 +60,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.7"
+    plugin_version = "1.0.8"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -81,6 +84,12 @@ class JavOrganizer(_PluginBase):
         self._rescue_lock = threading.Lock()
         self._rescue_inflight: set[str] = set()
         self._last_115_full_scan: float = 0.0
+        self._ai_model_lock = threading.Lock()
+        self._ai_model_cache: Dict[str, Tuple[str, str, List[str]]] = {}
+        self._ai_model_status: str = ""
+        self._ai_model_status_provider: str = ""
+        self._115_directory_status: str = ""
+        self._115_probe_status: str = ""
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -107,11 +116,11 @@ class JavOrganizer(_PluginBase):
             theporndb_api_key=str(cfg.get("theporndb_api_key", "") or "").strip(),
             enabled_sources=list(sources_raw),
         )
+        provider = str(cfg.get("ai_provider") or "gemini")
         self._translator = Translator(
-            provider=str(cfg.get("ai_provider", "gemini") or "gemini"),
-            api_key=str(cfg.get("ai_api_key", "") or ""),
-            model=str(cfg.get("ai_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL),
-            base_url=str(cfg.get("ai_base_url", "") or ""),
+            provider=provider,
+            **provider_settings(cfg, provider),
+            exact_model=True,
             proxy=proxy or None,
             use_mp_proxy=use_mp_proxy,
             plot_translate_mode=str(cfg.get("plot_translate_mode", "follow_ai") or "follow_ai"),
@@ -152,6 +161,27 @@ class JavOrganizer(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         return [
+            {
+                "path": "/refresh_ai_models",
+                "endpoint": self.api_refresh_ai_models,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "读取已保存的 AI 引擎的模型列表",
+            },
+            {
+                "path": "/verify_115_pending",
+                "endpoint": self.api_verify_115_pending,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "只读核查 115 待办，不执行转存",
+            },
+            {
+                "path": "/check_115_directory",
+                "endpoint": self.api_check_115_directory,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "验证已保存的 115 目录是否可读",
+            },
             {
                 "path": "/test_scrape",
                 "endpoint": self.api_test_scrape,
@@ -740,6 +770,8 @@ class JavOrganizer(_PluginBase):
                 operator = Cloud115Watcher.get_u115_oper(sc)
                 if not operator or not callable(getattr(operator, "get_item_strict", None)):
                     return {"success": False, "reason": "u115_strict_required"}
+                if remaining := self._cloud115_retry_remaining(operator):
+                    return {"success": False, "reason": "115 查询退避中", "retry_after": remaining}
                 if operator.get_item_strict(Path(file_abs)):
                     return {"success": False, "reason": "cloud_target_exists", "dest": file_abs}
                 dest_dir = self._ensure_verified_cloud_folder(sc, operator, folder_path)
@@ -791,6 +823,7 @@ class JavOrganizer(_PluginBase):
         cloud_sibling_subs: Optional[List[FileItem]] = None,
         cloud_subtitles_planned: bool = False,
         naming_source_path: str = "",
+        raise_cloud_query_errors: bool = False,
     ) -> bool:
         with _POST_LOCK:
             try:
@@ -807,6 +840,8 @@ class JavOrganizer(_PluginBase):
                 )
                 return True
             except Exception as e:
+                if raise_cloud_query_errors and is_storage_query_error(e):
+                    raise
                 logger.error(f"[JavOrganizer] 后处理异常 ({parsed.number}): {e}", exc_info=True)
                 self._add_history(
                     entry_type=entry_type,
@@ -929,7 +964,7 @@ class JavOrganizer(_PluginBase):
                         if storagechain.get_file_item_strict("u115", Path(target_folder) / gf.name):
                             continue
                         if not storagechain.upload_file(target_diritem, gf, gf.name):
-                            raise OSError(f"无法确认 115 侧车文件 {gf.name} 已上传")
+                            raise Cloud115Unavailable(f"无法确认 115 侧车文件 {gf.name} 已上传")
 
             # 5. Local /媒体库 mirror write (for OneSTRM where download_other_files=no)
             if not is_local and bool(self._config.get("mirror_local_media", False)) and target_folder.startswith("/媒体库"):
@@ -1387,6 +1422,8 @@ class JavOrganizer(_PluginBase):
                 try:
                     matched_subs.append((advance(step), step))
                 except Exception as exc:
+                    if is_storage_query_error(exc):
+                        raise
                     reason = str(exc) if isinstance(exc, TransferReview) else type(exc).__name__
                     attachment_errors.append(f"{PurePosixPath(step['target']).name}: {reason}")
 
@@ -1403,6 +1440,7 @@ class JavOrganizer(_PluginBase):
                 cloud_sibling_subs=[item for item, _ in matched_subs],
                 cloud_subtitles_planned=len(steps) > 1,
                 naming_source_path=src,
+                raise_cloud_query_errors=True,
             ):
                 raise TransferReview("视频已确认入库，刮削文件写入未完成；后续只补后处理")
             plan["post_processed"] = True
@@ -1432,6 +1470,30 @@ class JavOrganizer(_PluginBase):
         except Exception as exc:
             logger.warn(f"[JavOrganizer] 已入库，源目录未清理: {type(exc).__name__}")
 
+    def _cloud115_retry_remaining(self, operator=None) -> int:
+        local = self._watcher.query_retry_remaining() if self._watcher else 0
+        return max(local, Cloud115Watcher.mp_cooldown_remaining(operator))
+
+    def _record_cloud_issue(self, plan, exc, operator=None) -> str:
+        if is_storage_query_error(exc):
+            issue = "storage"
+            reason = ("影片已确认，115 后处理请求未确认，暂停本轮"
+                      if plan["steps"][0].get("state") == "confirmed"
+                      else "115 查询或转存回执未确认，暂不发起或补发")
+            self._watcher.defer_queries(operator)
+        elif isinstance(exc, TransferConflict):
+            issue = "conflict"
+            reason = str(exc)
+        else:
+            issue = "review"
+            reason = str(exc) if isinstance(exc, TransferReview) else f"状态不明（{type(exc).__name__}），不补发已发起的操作"
+        if (plan.get("last_issue"), plan.get("last_error")) != (issue, reason):
+            plan["last_issue"], plan["last_error"] = issue, reason
+            plan.pop("last_probe", None)
+            self._watcher.save_plan(plan)
+            logger.warn(f"[JavOrganizer] 115 转存待核查 {plan['steps'][0]['target']!r}: {reason}")
+        return reason
+
     def run_cloud115_watch(self) -> Dict[str, Any]:
         if not self._enabled or not self._watcher:
             return {"skipped": True, "reason": "disabled"}
@@ -1440,6 +1502,8 @@ class JavOrganizer(_PluginBase):
 
         summary = {"scanned": 0, "processed": 0, "errors": 0, "life_events": 0, "items": [], "review": []}
         try:
+            if remaining := self._cloud115_retry_remaining():
+                return {**summary, "skipped": True, "reason": "115 查询退避中", "retry_after": remaining}
             try:
                 watch_dirs = self._cloud115_watch_dirs()
             except ValueError as exc:
@@ -1451,6 +1515,8 @@ class JavOrganizer(_PluginBase):
                 "get_item_strict", "copy_item", "move_item", "rename",
             )):
                 return {**summary, "error": "请配置 u115 并升级支持严格转移接口的 MoviePilot V3，未执行转移"}
+            if remaining := self._cloud115_retry_remaining(operator):
+                return {**summary, "skipped": True, "reason": "MP 的 115 存储正在风控冷却", "retry_after": remaining}
 
             def process(plan):
                 try:
@@ -1458,17 +1524,15 @@ class JavOrganizer(_PluginBase):
                     summary["processed"] += 1
                     summary["items"].append({"number": plan.get("number", ""), "dest": target})
                 except Exception as exc:
-                    reason = str(exc) if isinstance(exc, TransferReview) else type(exc).__name__
-                    target = plan["steps"][0]["target"]
-                    if plan.get("last_error") != reason:
-                        plan["last_error"] = reason
-                        self._watcher.save_plan(plan)
-                        logger.warn(f"[JavOrganizer] 115 转存待核查 {target!r}: {reason!r}")
+                    reason = self._record_cloud_issue(plan, exc, operator)
                     summary["errors"] += 1
-                    summary["review"].append({"dest": target, "reason": reason})
+                    summary["review"].append({"dest": plan["steps"][0]["target"], "reason": reason})
 
             for plan in plans:
-                process(plan)
+                if plan.get("last_issue") != "conflict":
+                    process(plan)
+                if self._cloud115_retry_remaining(operator):
+                    return {**summary, "error": "115 查询暂不可用，已暂停本轮"}
 
             cookie = str(self._config.get("cloud115_cookie") or "").strip()
             if cookie:
@@ -1481,6 +1545,8 @@ class JavOrganizer(_PluginBase):
                     candidates = self._watcher.scan_watch_dirs(chain, watch_dirs, self._cloud115_exclude_dirs())
                     self._last_115_full_scan = time.time()
             except Exception as exc:
+                if is_storage_query_error(exc) or self._cloud115_retry_remaining(operator):
+                    self._watcher.defer_queries(operator)
                 logger.warn(f"[JavOrganizer] 115 目录扫描失败: {type(exc).__name__}")
                 return {**summary, "error": "115 目录扫描失败，请检查 MP 存储和监控路径"}
             summary["scanned"] = len(candidates)
@@ -1491,6 +1557,8 @@ class JavOrganizer(_PluginBase):
                     plan = self._build_cloud_plan(key, video, subs, parent, mode)
                     if plan:
                         process(plan)
+                    if self._cloud115_retry_remaining(operator):
+                        return {**summary, "error": "115 查询暂不可用，已暂停本轮"}
                 except Exception as exc:
                     reason = str(exc) if isinstance(exc, TransferReview) else type(exc).__name__
                     summary["errors"] += 1
@@ -1928,6 +1996,76 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # REST API endpoints
     # ------------------------------------------------------------------
+    def _cached_ai_models(self, provider: str, config: dict) -> List[str]:
+        entry = self._ai_model_cache.get(provider)
+        saved = provider_settings(config, provider)
+        if entry and entry[:2] == (saved["base_url"], saved["api_key"]):
+            return entry[2]
+        return []
+
+    def api_refresh_ai_models(self):
+        if not self._ai_model_lock.acquire(blocking=False):
+            return {"success": False, "message": "正在读取模型列表，请稍候"}
+        try:
+            config = dict(self._config)
+            provider = str(config.get("ai_provider") or "gemini")
+            saved = provider_settings(config, provider)
+            proxy = Translator._resolve_proxy(config.get("proxy"), bool(config.get("use_mp_proxy", True)))
+            try:
+                models = list_provider_models(provider, saved["base_url"], saved["api_key"], proxy)
+            except ModelListError as exc:
+                self._ai_model_status_provider = provider
+                self._ai_model_status = str(exc)
+                return {"success": False, "message": self._ai_model_status}
+            self._ai_model_cache[provider] = (saved["base_url"], saved["api_key"], models)
+            self._ai_model_status_provider = provider
+            self._ai_model_status = f"已读取 {len(models)} 个模型。重新打开设置即可选择，也可继续手填。"
+            return {"success": True, "message": self._ai_model_status, "data": models}
+        finally:
+            self._ai_model_lock.release()
+
+    def api_verify_115_pending(self):
+        result = self._verify_115_pending()
+        self._115_probe_status = result["message"]
+        return result
+
+    def _verify_115_pending(self):
+        if not self._watcher:
+            return {"success": False, "message": "115 任务数据库尚未初始化"}
+        if not self._scan_lock.acquire(blocking=False):
+            return {"success": False, "message": "115 任务正在运行，请稍后再核查"}
+        try:
+            if self._cloud115_retry_remaining():
+                return {"success": False, "message": "115 查询暂不可用，已暂停频繁检查"}
+            operator = Cloud115Watcher.get_u115_oper(StorageChain())
+            if not callable(getattr(operator, "get_item_strict", None)):
+                return {"success": False, "message": "MP 的 115 存储未就绪"}
+            if remaining := self._cloud115_retry_remaining(operator):
+                return {"success": False, "message": f"MP 的 115 存储正在风控冷却，约剩 {remaining} 秒"}
+            checked = 0
+            with _U115_LOCK:
+                plans = sorted(self._watcher.pending_plans(),
+                               key=lambda p: (bool(p.get("last_probe")), not bool(p.get("last_error"))))
+                for plan in plans[:10]:
+                    try:
+                        status, message = probe_transfer(operator, plan)
+                    except Exception as exc:
+                        self._record_cloud_issue(plan, exc, operator)
+                        if is_storage_query_error(exc):
+                            return {"success": False, "message": f"已核查 {checked} 项，115 查询失败，未继续请求"}
+                        continue
+                    plan["last_probe"] = message
+                    if status == "conflict":
+                        plan["last_issue"], plan["last_error"] = status, message
+                    if status == "ready" and plan.get("last_issue") == "conflict":
+                        plan.pop("last_issue", None)
+                        plan.pop("last_error", None)
+                    self._watcher.save_plan(plan)
+                    checked += 1
+            return {"success": True, "message": f"已只读核查 {checked} 项（每次最多 10 项）；未执行移动、复制或删除"}
+        finally:
+            self._scan_lock.release()
+
     def api_test_scrape(self, number: str = "START-663", translate: bool = True, force_refresh: bool = False):
         parsed = parse_file(f"{number}.mp4")
         if not parsed:
@@ -1953,11 +2091,46 @@ class JavOrganizer(_PluginBase):
         return {"success": not result.get("error"), "data": result}
 
     def api_list_115_dirs(self, path: str = "/"):
-        sc = StorageChain()
-        clean = "/" + path.strip().strip("/") if path.strip() != "/" else "/"
-        item = FileItem(storage="u115", path=clean if clean == "/" else clean + "/", type="dir")
-        dirs = [f.path.rstrip("/") for f in (sc.list_files(item, recursion=False) or []) if f.type == "dir"]
-        return {"success": True, "data": dirs}
+        try:
+            clean = str(safe_cloud_path(path.strip()))
+        except ValueError as exc:
+            return {"success": False, "message": str(exc)}
+        with _U115_LOCK:
+            if remaining := self._cloud115_retry_remaining():
+                return {"success": False, "message": f"115 查询退避中（约 {remaining} 秒），可先手填完整路径"}
+            operator = None
+            try:
+                sc = StorageChain()
+                operator = Cloud115Watcher.get_u115_oper(sc)
+                if remaining := self._cloud115_retry_remaining(operator):
+                    return {"success": False, "message": f"MP 的 115 存储正在风控冷却（约 {remaining} 秒），可先手填完整路径"}
+                if clean == "/":
+                    item = FileItem(storage="u115", path="/", type="dir")
+                else:
+                    strict = getattr(sc, "get_file_item_strict", None)
+                    if not callable(strict):
+                        return {"success": False, "message": "当前 MP 不支持严格的 115 路径查询"}
+                    item = strict("u115", Path(clean))
+                if not item or item.type != "dir":
+                    return {"success": False, "message": f"115 中没有这个目录：{clean}"}
+                if clean != "/" and not item.fileid:
+                    raise Cloud115Unavailable("115 未返回目录标识")
+                children = Cloud115Watcher.list_directory(sc, item)
+                return {"success": True, "data": [f.path.rstrip("/") for f in children if f.type == "dir"]}
+            except Exception:
+                if self._watcher:
+                    self._watcher.defer_queries(operator)
+            return {"success": False, "message": "MP 的 115 目录列表读取失败；请检查存储授权、网络和 115 风控日志，可先手填完整路径"}
+
+    def api_check_115_directory(self):
+        path = self._default_target_root()
+        result = self.api_list_115_dirs(path)
+        self._115_directory_status = (
+            f"115 目录 {path} 可读取，有 {len(result['data'])} 个直接子目录。"
+            + (" 根目录仅用于检查，请填写具体的入库目录。" if path == "/" else "")
+            if result["success"] else str(result["message"])
+        )
+        return {"success": result["success"], "message": self._115_directory_status}
 
     def api_history(self, limit: int = 30):
         return {"success": True, "data": self._get_history(limit=limit)}
@@ -2288,6 +2461,41 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # Vuetify UI Form & Detail Page
     # ------------------------------------------------------------------
+    def _ai_model_form(self) -> List[dict]:
+        return [
+            {
+                "component": "VRow", "props": {"show": f"(model.ai_provider || 'gemini') === '{provider}'"},
+                "content": [
+                    {"component": "VCol", "props": {"cols": 12}, "content": [
+                        {"component": "VCombobox", "props": {
+                            "model": f"ai_model_{provider}", "label": f"{title} 模型",
+                            "autocomplete": "off", "clearable": True,
+                            "items": self._cached_ai_models(provider, self._config),
+                            "hint": "可手动输入模型 ID。先保存后，在「查看数据 → 读取 AI 模型」查询服务端列表，再打开设置选择。",
+                            "persistentHint": True,
+                        }},
+                    ]},
+                    {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                        {"component": "VTextField", "props": {
+                            "model": f"ai_api_key_{provider}", "label": f"{title} API Key",
+                            "type": "password", "autocomplete": "new-password",
+                        }},
+                    ]},
+                    {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                        {"component": "VTextField", "props": {
+                            "model": f"ai_base_url_{provider}", "label": f"{title} Base URL（可选）",
+                            "hint": hint,
+                            "persistentHint": True,
+                        }},
+                    ]},
+                ],
+            }
+            for provider, title, hint in (
+                ("gemini", "Gemini", "留空使用 Google Gemini 官方地址。"),
+                ("openai", "OpenAI 兼容", "留空使用 DeepSeek；其他服务填完整 API Base URL（如有 /v1 需保留）。"),
+            )
+        ]
+
     @staticmethod
     def _cloud115_pair_form() -> List[dict]:
         nodes = [{
@@ -2415,7 +2623,7 @@ class JavOrganizer(_PluginBase):
             ("naming", "输出命名", "mdi-format-letter-case", "设置整理后的相对目录、媒体标题、视频和图片命名。不会重命名已入库的文件。"),
             ("metadata", "刮削与翻译", "mdi-translate", "设置可选数据源、AI 服务和简介翻译策略。"),
             ("artwork", "封面与字幕", "mdi-image-multiple-outline", "设置封面角标、预览样式和字幕来源。"),
-            ("integrations", "外部联动", "mdi-connection", "管理 JavDB Cookie、OneSTRM 回调和 Emby 刷新。"),
+            ("integrations", "外部联动", "mdi-connection", "管理 OneSTRM 回调和 Emby 刷新。"),
             ("mteam", "馒头与清理", "mdi-download-box-outline", "配置滚动下载、空间限制和整理后自动删种。"),
         )
         navigation, panels = [], []
@@ -2537,7 +2745,7 @@ class JavOrganizer(_PluginBase):
                         "model": "target_115_root",
                         "storage": "u115",
                         "label": "115 默认上传目录（分流兜底）",
-                        "hint": "使用 MP 已配置的 115 存储。无需开启转存监控即可浏览；选中的目录用于 qB 的 115 入库及未配对时的转存。",
+                        "hint": "列表打不开时，可直接填写 115 上的完整目录（不要填 /）；保存后用「查看数据 → 检查 115 目录」验证。浏览和转存仍使用 MP 的 115 存储。",
                         "persistentHint": True,
                     },
                 },
@@ -2718,6 +2926,15 @@ class JavOrganizer(_PluginBase):
                 {
                     "component": "VTextField",
                     "props": {
+                        "model": "javdb_cookie", "label": "JavDB Cookie（可选）",
+                        "type": "password", "autocomplete": "new-password",
+                        "hint": "仅用于 JavDB 刮削。留空继续使用不需要登录的查询流程。",
+                        "persistentHint": True, "class": "mb-4",
+                    },
+                },
+                {
+                    "component": "VTextField",
+                    "props": {
                         "model": "theporndb_api_key", "label": "ThePornDB API Key（可选）",
                         "type": "password", "autocomplete": "new-password",
                         "hint": "填写后按番号查询 ThePornDB，用来补充原有数据源；留空禁用。不使用翻译 API Key。",
@@ -2731,7 +2948,7 @@ class JavOrganizer(_PluginBase):
                     "content": [
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 6},
+                            "props": {"cols": 12},
                             "content": [
                                 {
                                     "component": "VSelect",
@@ -2748,50 +2965,12 @@ class JavOrganizer(_PluginBase):
                                 }
                             ],
                         },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12, "md": 6},
-                            "content": [
-                                {
-                                    "component": "VCombobox",
-                                    "props": {
-                                        "model": "ai_model",
-                                        "label": "AI 模型",
-                                        "autocomplete": "off",
-                                        "items": ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-argon", "deepseek-chat"],
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "ai_api_key",
-                                        "label": "翻译 API Key",
-                                        "hint": "用于 Gemini / OpenAI 兼容服务；留空使用免费翻译。",
-                                        "type": "password",
-                                        "autocomplete": "new-password",
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "ai_base_url",
-                                        "label": "AI 自定义 Base URL（可选）",
-                                    },
-                                }
-                            ],
-                        },
+                    ],
+                },
+                *self._ai_model_form(),
+                {
+                    "component": "VRow",
+                    "content": [
                         {
                             "component": "VCol",
                             "props": {"cols": 12},
@@ -3007,26 +3186,6 @@ class JavOrganizer(_PluginBase):
                     "content": [
                         {
                             "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {
-                                    "component": "VTextField",
-                                    "props": {
-                                        "model": "javdb_cookie",
-                                        "label": "JavDB Cookie（可选）",
-                                        "type": "password",
-                                        "autocomplete": "new-password",
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
                             "props": {"cols": 12, "md": 6},
                             "content": [
                                 {
@@ -3171,10 +3330,10 @@ class JavOrganizer(_PluginBase):
             "target_115_root": DEFAULT_TARGET_ROOT,
             "routing_rules": DEFAULT_ROUTING_RULES,
             "ai_provider": "gemini",
-            "ai_model": DEFAULT_GEMINI_MODEL,
-            "ai_api_key": "",
+            **{f"ai_{key}_{provider}": value
+               for provider in ("gemini", "openai")
+               for key, value in provider_settings(self._config, provider).items()},
             "theporndb_api_key": "",
-            "ai_base_url": "",
             "plot_translate_mode": "follow_ai",
             "watermark_enabled": True,
             "watermark_style": "pill_row",
@@ -3223,8 +3382,32 @@ class JavOrganizer(_PluginBase):
     def get_page(self) -> List[dict]:
         rows = self._get_history(limit=30)
         pending = self._watcher.pending_plans() if self._watcher else []
-        review = [plan for plan in pending if plan.get("last_error")]
+        review = [plan for plan in pending if plan.get("last_error") or plan.get("last_probe")]
         alerts = []
+
+        def action(label, endpoint):
+            return {
+                "component": "VBtn",
+                "props": {"variant": "tonal", "class": "me-2 mb-2"},
+                "text": label,
+                "events": {"click": {"api": f"plugin/JavOrganizer/{endpoint}", "method": "POST"}},
+            }
+
+        provider = self._config.get("ai_provider") or "gemini"
+        if provider in ("gemini", "openai"):
+            alerts.append(action("读取当前 AI 模型列表", "refresh_ai_models"))
+            if self._ai_model_status_provider == provider and self._ai_model_status:
+                alerts.append({"component": "p", "text": self._ai_model_status})
+        alerts.append(action("检查默认 115 上传目录", "check_115_directory"))
+        if pending:
+            alerts.append(action("只读核查 115 待办", "verify_115_pending"))
+        if self._115_probe_status:
+            alerts.append({"component": "p", "text": self._115_probe_status})
+        if self._115_directory_status:
+            alerts.append({"component": "p", "text": self._115_directory_status})
+        if remaining := self._cloud115_retry_remaining():
+            alerts.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal"},
+                           "text": f"115 查询暂缓，约剩 {remaining} 秒；未丢弃待办。"})
         try:
             self._cloud115_pairs()
         except ValueError as exc:
@@ -3235,11 +3418,25 @@ class JavOrganizer(_PluginBase):
         if review:
             alerts.append({
                 "component": "VAlert", "props": {"type": "warning", "variant": "tonal"},
-                "text": f"115 转存待核查：{len(review)} 项。结果不明时不会重复移动或复制，请核对源与目标。",
+                "text": f"115 转存待核查：{len(review)} 条源文件任务。同一目标可能对应多条任务，结果不明时不重发。",
             })
-            alerts.extend({
-                "component": "p", "text": f"{plan['steps'][0]['target']}：{plan['last_error']}",
-            } for plan in review[:10])
+            grouped = {}
+            for plan in review[:10]:
+                video = plan["steps"][0]
+                reason = plan.get("last_probe") or plan.get("last_error") or ""
+                if reason == "StorageQueryError":
+                    reason = "115 查询失败，未确认结果；不重发已发起的操作"
+                sub_count = sum(step.get("state") != "confirmed" for step in plan["steps"][1:])
+                state = {"confirmed": "影片已确认", "ready": "影片尚未提交"}.get(
+                    video.get("state", "ready"), "影片结果待确认")
+                state += f" · 待确认字幕 {sub_count} 个" if sub_count else ""
+                grouped.setdefault(video["target"], []).append(
+                    {"component": "li", "text": f"{video['source']['path']}：{state}。{reason}"})
+            for target, details in grouped.items():
+                alerts.append({"component": "p", "text": f"目标：{target}"})
+                alerts.append({"component": "ul", "props": {"class": "ms-5 mb-2"}, "content": details})
+            if len(review) > 10:
+                alerts.append({"component": "p", "text": f"仅显示前 10 条，另有 {len(review) - 10} 条保存在任务数据库中。"})
         trs = []
         for r in rows:
             trs.append(

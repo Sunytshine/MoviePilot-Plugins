@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from contextlib import closing
@@ -12,7 +13,7 @@ import requests
 
 from .parser import is_video_file, parse_file
 from .subtitles import SUB_EXTS
-from .verified_transfer import match_subtitle, safe_cloud_path
+from .verified_transfer import Cloud115Unavailable, match_subtitle, safe_cloud_path
 
 LIFE_HISTORY_URL = "https://life.115.com/api/1.0/web/1.0/life/life_list"
 
@@ -103,6 +104,31 @@ class Cloud115Watcher:
 
     def has_life_baseline(self) -> bool:
         return bool(self._get_state("last_life_ts", ""))
+
+    def query_retry_remaining(self) -> int:
+        try:
+            return max(0, int(float(self._get_state("query_retry_after", "0")) - time.time() + 1))
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def mp_cooldown_remaining(operator: Any) -> int:
+        # Best-effort read of the shared MP backend's deadline, never writes or resets it.
+        deadline = getattr(operator, "_limit_until", None)
+        if not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+            return 0
+        return max(0, math.ceil(deadline - time.time()))
+
+    def defer_queries(self, operator: Any = None) -> None:
+        seconds = max(600, self.query_retry_remaining(), self.mp_cooldown_remaining(operator))
+        self._set_state("query_retry_after", str(time.time() + seconds))
+
+    @staticmethod
+    def list_directory(storagechain: Any, item: Any) -> List[Any]:
+        children = storagechain.list_files(item, recursion=False)
+        if children is None:
+            raise Cloud115Unavailable("115 未返回目录列表")
+        return children
 
     @staticmethod
     def _parse_cookie(cookie_str: str) -> Dict[str, str]:
@@ -221,12 +247,15 @@ class Cloud115Watcher:
             wdir = "/" + raw_dir.strip().strip("/")
             if wdir == "/":
                 continue
-            root_item = storagechain.get_item(FileItem(storage="u115", path=wdir + "/")) or storagechain.get_item(
+            strict = getattr(storagechain, "get_file_item_strict", None)
+            root_item = strict("u115", Path(wdir)) if callable(strict) else storagechain.get_item(
                 FileItem(storage="u115", path=wdir)
             )
             if not root_item:
                 continue
-            entries = storagechain.list_files(root_item, recursion=False) or []
+            if root_item.type != "dir" or not root_item.fileid:
+                raise Cloud115Unavailable("115 监控目录未返回有效目录标识")
+            entries = self.list_directory(storagechain, root_item)
 
             top_subs = [e for e in entries if e.type == "file" and Path(e.name).suffix.lower() in SUB_EXTS]
 
@@ -241,7 +270,7 @@ class Cloud115Watcher:
                         continue
                     # Only inspect subfolder if folder name looks like a JAV ID or has no obvious non-AV marker
                     time.sleep(0.5)
-                    sub_entries = storagechain.list_files(entry, recursion=False) or []
+                    sub_entries = self.list_directory(storagechain, entry)
                     sub_subs = [s for s in sub_entries if s.type == "file" and Path(s.name).suffix.lower() in SUB_EXTS]
                     for sf in sub_entries:
                         if sf.type != "file" or not is_video_file(sf.name):

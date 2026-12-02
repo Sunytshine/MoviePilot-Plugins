@@ -24,7 +24,7 @@ environment:
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
 | [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [成人电影刮削整理](plugins.v3/javorganizer) | v1.0.7 | 多 qB 下载器、本地或 115 入库、可选 ThePornDB 数据源 |
+| [成人电影刮削整理](plugins.v3/javorganizer) | v1.0.8 | 多 qB 下载器、AI 模型列表、115 冷却保护与只读核查 |
 
 ## 目录结构
 
