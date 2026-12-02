@@ -54,13 +54,16 @@ from .verified_transfer import (
 _POST_LOCK = threading.Lock()
 _U115_LOCK = threading.RLock()
 _MAX_CLOUD_PAIRS = 8
+_115_DIR_TTL = 600
+_115_DIR_CACHE_SIZE = 24
+_115_DIR_PAGE_SIZE = 20
 
 
 class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -90,6 +93,9 @@ class JavOrganizer(_PluginBase):
         self._ai_model_status_provider: str = ""
         self._115_directory_status: str = ""
         self._115_probe_status: str = ""
+        self._115_dir_cache_lock = threading.Lock()
+        self._115_dir_cache: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
+        self._115_dir_view: Dict[str, Any] = {}
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -205,6 +211,13 @@ class JavOrganizer(_PluginBase):
                 "auth": "bear",
                 "summary": "列出 115 子目录",
                 "description": "读取 u115 指定路径下的子目录",
+            },
+            {
+                "path": "/browse_115_directory",
+                "endpoint": self.api_browse_115_directory,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "按需读取 115 子目录并缓存下拉选项",
             },
             {
                 "path": "/history",
@@ -2090,12 +2103,62 @@ class JavOrganizer(_PluginBase):
         result = self.run_cloud115_watch()
         return {"success": not result.get("error"), "data": result}
 
+    def _saved_115_paths(self) -> List[str]:
+        raw_paths = [self._config.get("target_115_root")]
+        watch_paths = str(self._config.get("cloud115_watch_dirs") or "")
+        raw_paths.extend(watch_paths.replace("\n", ",").split(","))
+        raw_paths.extend(self._config.get(f"cloud115_pair_{key}_{i}")
+                         for i in range(1, _MAX_CLOUD_PAIRS + 1) for key in ("src", "dst"))
+        paths = {}
+        for raw in raw_paths:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            try:
+                path = str(safe_cloud_path("/" + raw.strip().strip("/")))
+            except ValueError:
+                continue
+            if path != "/":
+                paths[path] = None
+        return list(paths)
+
+    def _115_dir_options(self) -> List[str]:
+        options = dict.fromkeys(self._saved_115_paths())
+        with self._115_dir_cache_lock:
+            for parent, (_, children) in reversed(self._115_dir_cache.items()):
+                if parent != "/":
+                    options[parent] = None
+                for child in children:
+                    options[child] = None
+                    if len(options) >= 400:
+                        return list(options)[:400]
+        return list(options)
+
+    def _remember_115_dirs(self, parent: str, children: List[str]) -> None:
+        with self._115_dir_cache_lock:
+            self._115_dir_cache.pop(parent, None)
+            self._115_dir_cache[parent] = (time.monotonic(), tuple(children))
+            if len(self._115_dir_cache) > _115_DIR_CACHE_SIZE:
+                self._115_dir_cache.pop(next(iter(self._115_dir_cache)))
+
+    def _cached_115_dirs(self, parent: str, *, fresh: bool = True) -> Optional[Tuple[str, ...]]:
+        with self._115_dir_cache_lock:
+            entry = self._115_dir_cache.get(parent)
+        if entry and (not fresh or time.monotonic() - entry[0] < _115_DIR_TTL):
+            return entry[1]
+        return None
+
     def api_list_115_dirs(self, path: str = "/"):
+        return self._list_115_dirs(path)
+
+    def _list_115_dirs(self, path: str, *, use_cache: bool = True):
         try:
-            clean = str(safe_cloud_path(path.strip()))
+            parent = safe_cloud_path(path.strip())
+            clean = str(parent)
         except ValueError as exc:
             return {"success": False, "message": str(exc)}
         with _U115_LOCK:
+            if use_cache and (cached := self._cached_115_dirs(clean)) is not None:
+                return {"success": True, "data": list(cached), "cached": True}
             if remaining := self._cloud115_retry_remaining():
                 return {"success": False, "message": f"115 查询退避中（约 {remaining} 秒），可先手填完整路径"}
             operator = None
@@ -2112,19 +2175,58 @@ class JavOrganizer(_PluginBase):
                         return {"success": False, "message": "当前 MP 不支持严格的 115 路径查询"}
                     item = strict("u115", Path(clean))
                 if not item or item.type != "dir":
+                    with self._115_dir_cache_lock:
+                        self._115_dir_cache.pop(clean, None)
                     return {"success": False, "message": f"115 中没有这个目录：{clean}"}
                 if clean != "/" and not item.fileid:
                     raise Cloud115Unavailable("115 未返回目录标识")
                 children = Cloud115Watcher.list_directory(sc, item)
-                return {"success": True, "data": [f.path.rstrip("/") for f in children if f.type == "dir"]}
+                paths = set()
+                for child in children:
+                    if child.type != "dir" or not child.path:
+                        continue
+                    try:
+                        child_path = safe_cloud_path(child.path)
+                    except ValueError:
+                        continue
+                    if child_path != parent and child_path.parent == parent:
+                        paths.add(str(child_path))
+                dirs = sorted(paths, key=lambda name: (name.casefold(), name))
+                self._remember_115_dirs(clean, dirs)
+                return {"success": True, "data": dirs}
             except Exception:
                 if self._watcher:
                     self._watcher.defer_queries(operator)
+                if remaining := self._cloud115_retry_remaining(operator):
+                    return {"success": False, "message": f"115 目录读取失败，已暂停查询（约 {remaining} 秒）。可先手填路径。"}
             return {"success": False, "message": "MP 的 115 目录列表读取失败；请检查存储授权、网络和 115 风控日志，可先手填完整路径"}
+
+    def api_browse_115_directory(self, path: str = "/", page: int = 1):
+        try:
+            path = str(safe_cloud_path(path.strip()))
+        except ValueError as exc:
+            return {"success": False, "message": str(exc)}
+        result = self._list_115_dirs(path)
+        if result["success"]:
+            dirs = result["data"]
+            message = ("以下为缓存结果，本次未访问 115。" if result.get("cached")
+                       else f"读取成功：{len(dirs)} 个直接子目录。重新打开设置可在下拉中选择。")
+        else:
+            cached = self._cached_115_dirs(path, fresh=False)
+            dirs = cached or ()
+            message = result["message"]
+            if cached is not None:
+                message += " 以下为上次读取的结果，未实时验证。"
+        pages = max(1, (len(dirs) + _115_DIR_PAGE_SIZE - 1) // _115_DIR_PAGE_SIZE)
+        page = min(max(1, page), pages)
+        offset = (page - 1) * _115_DIR_PAGE_SIZE
+        self._115_dir_view = {"path": path, "page": page, "pages": pages, "message": message,
+                              "dirs": dirs[offset:offset + _115_DIR_PAGE_SIZE], "ok": result["success"]}
+        return {"success": result["success"], "message": message}
 
     def api_check_115_directory(self):
         path = self._default_target_root()
-        result = self.api_list_115_dirs(path)
+        result = self._list_115_dirs(path, use_cache=False)
         self._115_directory_status = (
             f"115 目录 {path} 可读取，有 {len(result['data'])} 个直接子目录。"
             + (" 根目录仅用于检查，请填写具体的入库目录。" if path == "/" else "")
@@ -2497,7 +2599,14 @@ class JavOrganizer(_PluginBase):
         ]
 
     @staticmethod
-    def _cloud115_pair_form() -> List[dict]:
+    def _115_dir_field(model: str, label: str, options: List[str], hint: str = "") -> dict:
+        props = {"model": model, "label": label, "items": options, "autocomplete": "off",
+                 "clearable": True, "noDataText": "尚无已读取的目录，可直接填写绝对路径"}
+        if hint:
+            props.update(hint=hint, persistentHint=True)
+        return {"component": "VCombobox", "props": props}
+
+    def _cloud115_pair_form(self, options: List[str]) -> List[dict]:
         nodes = [{
             "component": "VRow", "content": [{
                 "component": "VCol", "props": {"cols": 12},
@@ -2511,18 +2620,16 @@ class JavOrganizer(_PluginBase):
                 }],
             }],
         }]
+        nodes.append({
+            "component": "p", "props": {"show": "cloud115_paired", "class": "text-caption mb-2"},
+            "text": "可下拉选择或手填完整路径。要读取新目录，使用「查看数据 → 115 目录浏览」。",
+        })
         for index in range(1, _MAX_CLOUD_PAIRS + 1):
             columns = []
             for key, label in (("src", "待整理目录"), ("dst", "入库目录")):
                 columns.append({
                     "component": "VCol", "props": {"cols": 12, "md": 5},
-                    "content": [{
-                        "component": "VPathField",
-                        "props": {
-                            "model": f"cloud115_pair_{key}_{index}",
-                            "storage": "u115", "label": f"{index}. {label}",
-                        },
-                    }],
+                    "content": [self._115_dir_field(f"cloud115_pair_{key}_{index}", f"{index}. {label}", options)],
                 })
             remove = (
                 f"function () {{ for (let i = {index}; i < {_MAX_CLOUD_PAIRS}; i++) {{ "
@@ -2678,6 +2785,7 @@ class JavOrganizer(_PluginBase):
         }]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        dir_options = self._115_dir_options()
         sections = {
             "general": [
                 {
@@ -2739,16 +2847,10 @@ class JavOrganizer(_PluginBase):
                         "class": "mb-4",
                     },
                 },
-                {
-                    "component": "VPathField",
-                    "props": {
-                        "model": "target_115_root",
-                        "storage": "u115",
-                        "label": "115 默认上传目录（分流兜底）",
-                        "hint": "列表打不开时，可直接填写 115 上的完整目录（不要填 /）；保存后用「查看数据 → 检查 115 目录」验证。浏览和转存仍使用 MP 的 115 存储。",
-                        "persistentHint": True,
-                    },
-                },
+                self._115_dir_field(
+                    "target_115_root", "115 默认上传目录（分流兜底）", dir_options,
+                    "可下拉选择或手填完整路径（不要填 /）。在「查看数据 → 115 目录浏览」手动读取下拉选项。",
+                ),
             ],
             "qb": [
                 {
@@ -2887,23 +2989,17 @@ class JavOrganizer(_PluginBase):
                         },
                     ],
                 },
-                *self._cloud115_pair_form(),
+                *self._cloud115_pair_form(dir_options),
                 {
                     "component": "VRow",
                     "content": [
                         {
                             "component": "VCol",
                             "props": {"cols": 12, "md": 6, "show": "!cloud115_paired"},
-                            "content": [
-                                {
-                                    "component": "VPathField",
-                                    "props": {
-                                        "model": "cloud115_watch_dirs",
-                                        "storage": "u115",
-                                        "label": "115 转存监控目录（自定义，支持逗号分隔多个）",
-                                    },
-                                }
-                            ],
+                            "content": [self._115_dir_field(
+                                "cloud115_watch_dirs", "115 转存监控目录", dir_options,
+                                "可下拉选择单个路径；多个目录请手填，以逗号分隔。",
+                            )],
                         },
                         {
                             "component": "VCol",
@@ -3379,6 +3475,47 @@ class JavOrganizer(_PluginBase):
             "qb_auto_delete_delay": 5,
         }
 
+    def _115_browser_panel(self) -> dict:
+        view = self._115_dir_view
+
+        def browse(label, path, page=1, *, icon="mdi-folder-outline"):
+            return {
+                "component": "VBtn",
+                "props": {"size": "small", "variant": "tonal", "class": "me-2 mb-2", "prependIcon": icon,
+                          "style": {"maxWidth": "100%", "overflow": "hidden"}},
+                "text": label,
+                "events": {"click": {"api": "plugin/JavOrganizer/browse_115_directory", "method": "GET",
+                                     "params": {"path": path, "page": page}}},
+            }
+
+        nodes = [
+            {"component": "p", "props": {"class": "font-weight-bold mb-1"}, "text": "115 目录浏览"},
+            {"component": "p", "props": {"class": "text-caption mb-2"},
+             "text": "点选需要读取的目录；不会自动扫描。读到的路径会出现在插件设置的下拉框中。"},
+            browse("根目录 /", "/"),
+        ]
+        for path in self._saved_115_paths():
+            nodes.append(browse(path, path))
+        if view:
+            path, page, pages = view["path"], view["page"], view["pages"]
+            nodes.append({"component": "p", "props": {"class": "mb-1"}, "text": f"当前目录：{path}"})
+            if view["ok"]:
+                nodes.append({"component": "p", "props": {"class": "text-caption mb-2"}, "text": view["message"]})
+            else:
+                nodes.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal", "class": "mb-2"},
+                              "text": view["message"]})
+            if path != "/":
+                nodes.append(browse("上一级", str(PurePosixPath(path).parent), icon="mdi-arrow-up"))
+            for child in view["dirs"]:
+                nodes.append(browse(PurePosixPath(child).name, child))
+            if pages > 1:
+                nodes.append({"component": "p", "props": {"class": "text-caption mb-2"}, "text": f"第 {page} / {pages} 页"})
+                if page > 1:
+                    nodes.append(browse("上一页", path, page - 1, icon="mdi-chevron-left"))
+                if page < pages:
+                    nodes.append(browse("下一页", path, page + 1, icon="mdi-chevron-right"))
+        return {"component": "div", "props": {"class": "mb-4"}, "content": nodes}
+
     def get_page(self) -> List[dict]:
         rows = self._get_history(limit=30)
         pending = self._watcher.pending_plans() if self._watcher else []
@@ -3408,6 +3545,7 @@ class JavOrganizer(_PluginBase):
         if remaining := self._cloud115_retry_remaining():
             alerts.append({"component": "VAlert", "props": {"type": "warning", "variant": "tonal"},
                            "text": f"115 查询暂缓，约剩 {remaining} 秒；未丢弃待办。"})
+        alerts.append(self._115_browser_panel())
         try:
             self._cloud115_pairs()
         except ValueError as exc:
