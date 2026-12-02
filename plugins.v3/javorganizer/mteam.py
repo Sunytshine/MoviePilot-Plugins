@@ -109,6 +109,7 @@ class MTeamStore:
                     number TEXT NOT NULL,
                     source_path TEXT NOT NULL,
                     torrent_hash TEXT,
+                    downloader TEXT NOT NULL DEFAULT '',
                     delete_after REAL NOT NULL,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -117,6 +118,8 @@ class MTeamStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qb_cleanup_status ON qb_cleanup_queue(status, delete_after)")
+            if "downloader" not in {row[1] for row in conn.execute("PRAGMA table_info(qb_cleanup_queue)")}:
+                conn.execute("ALTER TABLE qb_cleanup_queue ADD COLUMN downloader TEXT NOT NULL DEFAULT ''")
             try:
                 conn.execute("ALTER TABLE mteam_pushed ADD COLUMN crack_model TEXT DEFAULT ''")
             except sqlite3.OperationalError:
@@ -203,23 +206,25 @@ class MTeamStore:
         source_path: str,
         delay_minutes: float = 5.0,
         torrent_hash: str = "",
+        downloader: str = "",
     ) -> None:
         now_ts = time.time()
         delete_after = now_ts + max(0.5, float(delay_minutes)) * 60.0
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             existing = conn.execute(
-                "SELECT id FROM qb_cleanup_queue WHERE source_path = ? AND status = 'pending' LIMIT 1",
-                (source_path,),
+                "SELECT id FROM qb_cleanup_queue WHERE source_path = ? AND downloader = ? AND torrent_hash = ? "
+                "AND status = 'pending' LIMIT 1",
+                (source_path, downloader, torrent_hash),
             ).fetchone()
             if existing:
                 return
             conn.execute(
                 """
-                INSERT INTO qb_cleanup_queue (number, source_path, torrent_hash, delete_after, status, created_at)
-                VALUES (?, ?, ?, ?, 'pending', ?)
+                INSERT INTO qb_cleanup_queue (number, source_path, torrent_hash, downloader, delete_after, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
                 """,
-                (number.upper(), source_path, torrent_hash, delete_after, now_str),
+                (number.upper(), source_path, torrent_hash, downloader, delete_after, now_str),
             )
             conn.commit()
 

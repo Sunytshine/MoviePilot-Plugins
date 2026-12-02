@@ -50,6 +50,7 @@ FALSE_PREFIXES = {
     "WEB", "UHD", "HDR", "SDR", "FPS", "BIT", "CH", "EP", "SP", "CD", "DISC",
     "PART", "VER", "WIN", "MAC", "IOS", "RGB", "YUV", "AVC", "AV", "HD", "SD", "FHD",
     "CCTV", "HDTV", "UHDTV", "FIFA", "UEFA", "NBA", "NFL", "BTV",
+    "WAV", "DSD", "DSF", "DFF", "PCM", "AIFF", "KHZ", "LOSSLESS",
 }
 
 UNCENSORED_BRANDS = ("1PONDO", "CARIB", "HEYZO", "10MUSUME", "PACO", "TOKYOHOT", "TOKYO-HOT", "KIN8", "MESUBUTA")

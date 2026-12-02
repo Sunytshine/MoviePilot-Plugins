@@ -57,7 +57,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.6"
+    plugin_version = "1.0.7"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -131,9 +131,12 @@ class JavOrganizer(_PluginBase):
             target = (str(cfg.get("target_local_root") or "未设置")
                       if self._target_storage() == "local" else self._default_target_root())
             logger.info(
-                f"JavOrganizer 已启用 | qB 入库={self._target_storage()}:{target} | "
+                f"JavOrganizer 已启用 | qB 监控目录={', '.join(self._watch_local_dirs()) or '未设置'} | "
+                f"qB 默认入库目录={self._target_storage()}:{target} | "
                 f"AI={self._translator.provider}:{self._translator.model}"
             )
+            if self._target_storage() == "u115" and target == "/":
+                logger.warn("[JavOrganizer] 115 默认上传目录是网盘根目录，已阻止插件处理 qB 入库，请选具体目录")
             if bool(cfg.get("mteam_run_once", False)):
                 cfg["mteam_run_once"] = False
                 self._config = cfg
@@ -378,9 +381,10 @@ class JavOrganizer(_PluginBase):
     # Config helpers
     # ------------------------------------------------------------------
     def _watch_local_dirs(self) -> List[str]:
-        raw = str(self._config.get("watch_local_dirs", "/pt/小姐姐/") or "/pt/小姐姐/")
+        raw = str(self._config.get("watch_local_dirs", "/pt/小姐姐/") or "")
         dirs = [x.strip() for x in raw.replace("\n", ",").split(",") if x.strip()]
-        return [Path(x).as_posix() if Path(x).is_absolute() else "/" + x.strip("/") for x in dirs]
+        paths = [Path(x) for x in dirs]
+        return [p.as_posix() for p in paths if p.is_absolute() and p != p.parent and ".." not in p.parts]
 
     def _default_target_root(self) -> str:
         raw = str(self._config.get("target_115_root", DEFAULT_TARGET_ROOT) or DEFAULT_TARGET_ROOT)
@@ -430,6 +434,8 @@ class JavOrganizer(_PluginBase):
                 except ValueError:
                     pass  # MP does not allow a rename hook to escape its configured library.
             return str(folder), str(dest), rename
+        if self._default_target_root() == "/":
+            raise ValueError("请在基础设置选择具体的 115 默认上传目录，不能使用网盘根目录")
         return build_target_paths(
             parsed=parsed, default_root=self._default_target_root(), raw_rules=self._routing_rules_text(),
             preserve_suffix=preserve_suffix, meta=meta, library_root=library_root,
@@ -492,6 +498,14 @@ class JavOrganizer(_PluginBase):
             path.is_relative_to(Path(d)) for d in self._watch_local_dirs()
         )
 
+    def _qb_source_allowed(self, source_path: str, source_item=None, downloader: str = "") -> bool:
+        if getattr(source_item, "storage", None) not in (None, "local"):
+            return False
+        selected = self._qb_selected_names()
+        if downloader and selected and downloader not in selected:
+            return False
+        return self._is_in_local_watch(source_path) and is_video_file(source_path)
+
     # ------------------------------------------------------------------
     # Scrape + Translate helper
     # ------------------------------------------------------------------
@@ -537,15 +551,12 @@ class JavOrganizer(_PluginBase):
         # If another plugin already provided mediainfo, skip
         if isinstance(data.get("mediainfo"), dict):
             return
-        raw_title = str(data.get("title") or "").strip()
-        meta_obj = data.get("meta")
-        org_str = str(getattr(meta_obj, "org_string", "") or "").strip() if meta_obj else ""
-        if not raw_title and not org_str:
+        fileitem = data.get("fileitem") or data.get("source_item")
+        source_path = str(getattr(fileitem, "path", "") or data.get("source_path") or "")
+        # Global recognition can carry a torrent title but no real file path.
+        if not self._qb_source_allowed(source_path, fileitem, str(data.get("downloader") or "")):
             return
-
-        parsed = parse_file(raw_title + ".mp4") if raw_title else None
-        if not parsed and org_str:
-            parsed = parse_file(org_str + ".mp4")
+        parsed = parse_file(source_path)
         if not parsed:
             return
 
@@ -553,7 +564,7 @@ class JavOrganizer(_PluginBase):
         if not meta or meta.source == "local":
             return
 
-        logger.info(f"[JavOrganizer] 补充识别命中番号: {parsed.number} (原标题: {raw_title})")
+        logger.info(f"[JavOrganizer] 补充识别命中番号: {parsed.number}，源文件: {source_path}（尚未整理）")
 
         try:
             display_title = OutputNaming.from_config(self._config).display_title(parsed, meta)
@@ -580,37 +591,24 @@ class JavOrganizer(_PluginBase):
             return
         ed = event.event_data
         source_path = str(getattr(ed, "source_path", "") or "")
-        rename_dict = getattr(ed, "rename_dict", None) or {}
-        in_watch = self._is_in_local_watch(source_path)
-
-        # Only intercept files in watched local AV dirs or explicitly recognized by this plugin
-        parsed = parse_file(source_path or str(rename_dict.get("original_name") or ""))
-        if not parsed:
+        if not self._qb_source_allowed(source_path, getattr(ed, "source_item", None)):
             return
-        if not in_watch and not (self._scraper and self._scraper.get_cached(parsed.number)):
+        parsed = parse_file(source_path)
+        if not parsed:
             return
         parsed = self._enrich_parsed_from_mteam(parsed)
 
         meta = self._scraper.get_cached(parsed.number) if self._scraper else None
         dest_base = getattr(ed, "path", None)
-        if self._target_storage() == "local" and (
-            not in_watch or not dest_base or getattr(getattr(ed, "source_item", None), "storage", None) not in (None, "local")
-        ):
+        if not dest_base:
             return
         try:
             folder, _, rename_str = self._qb_target_paths(
                 parsed, meta, str(dest_base) if dest_base else None, source_path=source_path)
-            if self._target_storage() == "local":
-                if dest_base and Path(rename_str).is_absolute():
-                    logger.warn("[JavOrganizer] MP 整理目录与插件的本地入库目录不一致，保留 MP 原有命名")
-                    return
-            else:
-                if dest_base and PurePosixPath(rename_str).is_absolute():
-                    naming = OutputNaming.from_config(self._config)
-                    stem = naming.video_stem(parsed, meta, bool(self._config.get("preserve_suffix", True)), source_path)
-                    parts = naming.folder_parts(parsed, meta, source_path)
-                    rename_str = PurePosixPath(*parts, f"{stem}{parsed.ext}").as_posix()
-                    folder = str(PurePosixPath(str(dest_base)).joinpath(*parts))
+            if Path(rename_str).is_absolute() or PurePosixPath(rename_str).is_absolute():
+                logger.warn(f"[JavOrganizer] qB 分流未应用：MP 整理目录 {dest_base} 不包含插件目标 {folder}")
+                return
+            if self._target_storage() == "u115":
                 self._validated_cloud_destination(folder, allow_invalid_mapping=True)
         except (ValueError, OSError, RuntimeError) as exc:
             logger.warn(f"[JavOrganizer] 整理重命名跳过: {exc}")
@@ -619,7 +617,7 @@ class JavOrganizer(_PluginBase):
         ed.updated = True
         ed.updated_str = rename_str
         ed.source = "JavOrganizer"
-        logger.info(f"[JavOrganizer] 整理重命名分流: {source_path} -> {rename_str}")
+        logger.info(f"[JavOrganizer] 整理分流计划: {source_path} -> {self._target_storage()}:{folder}（尚未入库）")
 
     @eventmanager.register(EventType.TransferComplete)
     def handle_transfer_complete(self, event: Event):
@@ -628,12 +626,13 @@ class JavOrganizer(_PluginBase):
         data = event.event_data
         fileitem = data.get("fileitem")
         transferinfo = data.get("transferinfo")
-        mediainfo = data.get("mediainfo")
         if not transferinfo or not getattr(transferinfo, "target_item", None):
             return
 
         target_item: FileItem = transferinfo.target_item
         src_path = fileitem.path if fileitem else ""
+        if not self._qb_source_allowed(src_path, fileitem, str(data.get("downloader") or "")):
+            return
         storage = self._target_storage()
         if storage == "local" and self._is_in_local_watch(src_path) and target_item.storage != "local":
             logger.warn("[JavOrganizer] 请将 MP 对应整理规则的目标存储也设置为本地")
@@ -648,13 +647,20 @@ class JavOrganizer(_PluginBase):
                 logger.warn(f"[JavOrganizer] 本地后处理跳过: {exc}；请检查 MP 目录设置")
                 return
 
-        media_source = getattr(mediainfo, "media_source", None) if mediainfo else None
-        # A custom output name may intentionally omit the number.
-        parsed = (parse_file(src_path) if src_path else None) or parse_file(target_item.path)
+        parsed = parse_file(src_path)
         if not parsed:
             return
-        if media_source != "jav" and not self._is_in_local_watch(src_path):
-            return
+        if storage == "u115":
+            try:
+                meta = self._scraper.get_cached(parsed.number) if self._scraper else None
+                expected, _, _ = self._qb_target_paths(parsed, meta, source_path=src_path)
+                self._validated_cloud_destination(expected, allow_invalid_mapping=True)
+                if safe_cloud_path(target_item.path).parent != safe_cloud_path(expected):
+                    logger.warn(f"[JavOrganizer] 115 后处理跳过：MP 实际目标 {target_item.path} 与插件目标 {expected} 不一致")
+                    return
+            except (ValueError, OSError, RuntimeError) as exc:
+                logger.warn(f"[JavOrganizer] 115 后处理跳过：{exc}")
+                return
 
         # Run post-processing asynchronously so TransferChain isn't blocked
         t = threading.Thread(
@@ -678,7 +684,7 @@ class JavOrganizer(_PluginBase):
         data = event.event_data
         fileitem = data.get("fileitem")
         src_path = str(fileitem.path or "") if fileitem else ""
-        if not src_path or getattr(fileitem, "storage", None) not in (None, "local") or not self._is_in_local_watch(src_path):
+        if not self._qb_source_allowed(src_path, fileitem, str(data.get("downloader") or "")):
             return
         local_file = Path(src_path)
         if not local_file.is_file() or not is_video_file(local_file):
@@ -693,13 +699,15 @@ class JavOrganizer(_PluginBase):
                 return
             self._rescue_inflight.add(src_path)
         logger.info(f"[JavOrganizer] 捕获到 MP 原生整理失败（疑被 TMDB 误判），启动插件自动接管: {parsed.number} ({src_path})")
-        threading.Thread(target=self._direct_transfer_local_file, args=(local_file,), daemon=True).start()
+        threading.Thread(target=self._direct_transfer_local_file, args=(local_file, data), daemon=True).start()
 
-    def _direct_transfer_local_file(self, local_file: Path) -> Dict[str, Any]:
+    def _direct_transfer_local_file(self, local_file: Path, event_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         src_path = str(local_file)
         try:
-            if not local_file.is_file() or not self._is_in_local_watch(src_path):
+            if not local_file.is_file() or not self._qb_source_allowed(src_path):
                 return {"success": False, "reason": "invalid_local_file"}
+            if not any(local_file.resolve().is_relative_to(Path(p).resolve()) for p in self._watch_local_dirs()):
+                return {"success": False, "reason": "source_outside_local_watch"}
             parsed = parse_file(local_file)
             if not parsed:
                 return {"success": False, "reason": "not_jav"}
@@ -710,8 +718,6 @@ class JavOrganizer(_PluginBase):
 
             folder_abs, file_abs, _ = self._qb_target_paths(parsed, meta, source_path=src_path)
             if self._target_storage() == "local":
-                if not any(local_file.resolve().is_relative_to(Path(p).resolve()) for p in self._watch_local_dirs()):
-                    return {"success": False, "reason": "source_outside_local_watch"}
                 sc = StorageChain()
                 dest_dir = sc.get_folder("local", Path(folder_abs))
                 if not dest_dir:
@@ -748,7 +754,7 @@ class JavOrganizer(_PluginBase):
                         or safe_cloud_path(target_item.path) != safe_cloud_path(file_abs)):
                     return {"success": False, "reason": "upload_failed", "dest": file_abs}
 
-            completed = self._safe_post_process("qB整理", parsed, local_file, target_item, dest_dir)
+            completed = self._safe_post_process("qB整理", parsed, local_file, target_item, dest_dir, event_data)
             return {"success": completed, "number": parsed.number, "dest": file_abs}
         except Exception as e:
             logger.error(f"[JavOrganizer] 自动接管整理异常 ({src_path}): {e}", exc_info=True)
@@ -978,12 +984,17 @@ class JavOrganizer(_PluginBase):
                 and source_video
                 and bool(self._config.get("qb_auto_delete_enabled", False))
                 and self._is_in_local_watch(str(source_video))
+                and raw_event_data
+                and raw_event_data.get("downloader") in self._qb_selected_names()
+                and raw_event_data.get("download_hash")
             ):
                 delay_mins = max(1, int(self._config.get("qb_auto_delete_delay", 5) or 5))
                 self._mteam_store.enqueue_cleanup(
                     number=parsed.number,
                     source_path=str(source_video),
                     delay_minutes=delay_mins,
+                    downloader=str(raw_event_data["downloader"]),
+                    torrent_hash=str(raw_event_data["download_hash"]),
                 )
                 threading.Timer(delay_mins * 60 + 5, self.run_qb_cleanup).start()
                 logger.info(f"[JavOrganizer] 已加入 qB 延迟删种队列 ({delay_mins} 分钟后清理): {source_video}")
@@ -1303,6 +1314,8 @@ class JavOrganizer(_PluginBase):
         if not parsed:
             return None
         paired_target = self._cloud115_pair_destination(snapshot["path"])
+        if paired_target is None and self._default_target_root() == "/":
+            raise TransferReview("115 默认上传目录是网盘根目录，请先选择具体目录或使用目录配对")
         sub_matches = []
         if self._config.get("sub_enabled", True):
             for sub in subtitles:
@@ -1553,17 +1566,47 @@ class JavOrganizer(_PluginBase):
         return "", "m-team.cc", False
 
     @staticmethod
-    def _get_qb_instance():
+    def _qb_services():
         try:
             services = DownloaderHelper().get_services() or {}
-            if "qb" in services and services["qb"] and services["qb"].instance:
-                return services["qb"].instance
-            for svc in services.values():
-                if svc and svc.instance and hasattr(svc.instance, "add_torrent"):
-                    return svc.instance
+            return {name: service for name, service in services.items()
+                    if name and getattr(service, "type", None) in ("qbittorrent", "qb")
+                    and getattr(service, "instance", None)}
         except Exception as e:
-            logger.warn(f"[JavOrganizer] 获取 qBittorrent 实例失败: {e}")
-        return None
+            logger.warn(f"[JavOrganizer] 获取 qBittorrent 列表失败: {type(e).__name__}")
+            return {}
+
+    def _qb_selected_names(self) -> List[str]:
+        raw = self._config.get("qb_downloaders")
+        return list(dict.fromkeys(name for name in raw if isinstance(name, str) and name)) if isinstance(raw, list) else []
+
+    def _selected_qb_services(self):
+        names = self._qb_selected_names()
+        services = self._qb_services() if names else {}
+        return {name: services[name] for name in names if name in services}
+
+    @staticmethod
+    def _qb_path(service, name: str, path: str, *, from_client: bool = False) -> str:
+        method = "normalize_return_path" if from_client else "normalize_path"
+        normalize = getattr(getattr(service, "module", None), method, None)
+        if callable(normalize):
+            return str(normalize(Path(path), name))
+        if getattr(getattr(service, "config", None), "path_mapping", None):
+            raise ValueError("下载器路径映射不可用")
+        return path
+
+    def _qb_torrent_rows(self, services):
+        rows = {}
+        for name, service in services.items():
+            try:
+                torrents, failed = service.instance.get_torrents()
+                if failed:
+                    raise OSError("queue unavailable")
+                rows[name] = torrents or []
+            except Exception:
+                logger.warn(f"[JavOrganizer] 读取所选 qB 队列失败: {name}，本轮不推种或删种")
+                return None
+        return rows
 
     def _done_numbers_from_history(self) -> set[str]:
         try:
@@ -1593,9 +1636,9 @@ class JavOrganizer(_PluginBase):
             if not apikey:
                 return {"success": False, "error": "未在 MoviePilot 站点中配置有效的馒头 (m-team) API Key"}
 
-            qb = self._get_qb_instance()
-            if not qb and not dry_run:
-                return {"success": False, "error": "未找到可用的 qBittorrent 下载器"}
+            services = self._selected_qb_services()
+            if not dry_run and (not services or len(services) != len(self._qb_selected_names())):
+                return {"success": False, "error": "请在「qB 入库」选择可用的 qBittorrent 下载器；不会回退到其他下载器"}
 
             cfg = self._config
             keyword = str(cfg.get("mteam_keyword", "LTX") or "LTX").strip()
@@ -1612,10 +1655,10 @@ class JavOrganizer(_PluginBase):
             min_free_gb = float(cfg.get("mteam_min_free_gb", 100) or 0)
             max_pages = max(1, min(50, int(cfg.get("mteam_max_pages", 20) or 20)))
             watch_dirs = self._watch_local_dirs()
-            download_dir = (watch_dirs[0] if watch_dirs else "/pt/小姐姐") + "/"
-
-            disk_path = watch_dirs[0] if watch_dirs and Path(watch_dirs[0]).exists() else "/pt"
-            du = shutil.disk_usage(disk_path)
+            if not watch_dirs or not Path(watch_dirs[0]).is_dir():
+                return {"success": False, "error": "请在「qB 入库」选择容器内可用的下载目录"}
+            download_dir = watch_dirs[0]
+            du = shutil.disk_usage(download_dir)
             free_gb = round(du.free / (1024 ** 3), 1)
 
             if not dry_run and min_free_gb > 0 and free_gb < min_free_gb:
@@ -1626,21 +1669,28 @@ class JavOrganizer(_PluginBase):
                     "disk_free_gb": free_gb,
                 }
 
-            active_qb = 0
+            active_by_client: Dict[str, int] = {}
             qb_numbers: set[str] = set()
-            if qb:
-                try:
-                    all_torrents, _ = qb.get_torrents()
-                    for t in all_torrents or []:
-                        t_name = str(getattr(t, "name", "") or "")
-                        p_t = parse_file(t_name + ".mp4")
-                        if p_t:
-                            qb_numbers.add(p_t.number.upper())
-                        t_tags = str(getattr(t, "tags", "") or "")
-                        if "JavOrganizer" in t_tags:
-                            active_qb += 1
-                except Exception as qe:
-                    logger.warn(f"[JavOrganizer] 读取 qB 队列失败: {qe}")
+            queues = self._qb_torrent_rows(services)
+            if queues is None and not dry_run:
+                return {"success": False, "error": "至少一个所选下载器队列不可读，无法核对跨下载器重复任务"}
+            for name, torrents in (queues or {}).items():
+                active_by_client[name] = 0
+                for t in torrents:
+                    t_name = str(getattr(t, "name", "") or "")
+                    p_t = parse_file(t_name + ".mp4")
+                    if p_t:
+                        qb_numbers.add(p_t.number.upper())
+                    t_tags = str(getattr(t, "tags", "") or "")
+                    tags_in_queue = {tag.strip() for tag in t_tags.split(",")}
+                    if "JavOrganizer" in tags_in_queue and float(getattr(t, "progress", 0) or 0) < 0.999:
+                        active_by_client[name] += 1
+            active_qb = sum(active_by_client.values())
+            try:
+                client_paths = {name: self._qb_path(service, name, download_dir)
+                                for name, service in services.items()} if not dry_run else {}
+            except Exception:
+                return {"success": False, "error": "无法应用所选 qB 下载器的路径映射"}
 
             allowed_slots = max(0, min(batch_limit, max_active - active_qb))
             if not dry_run and allowed_slots <= 0:
@@ -1743,13 +1793,17 @@ class JavOrganizer(_PluginBase):
 
                     mp_tag = str(getattr(settings, "TORRENT_TAG", "") or "MOVIEPILOT").strip()
                     tags = list(dict.fromkeys([t for t in (mp_tag, "JavOrganizer", "LTX" if feat["is_ltx"] else "") if t]))
-                    ok, _ = qb.add_torrent(
-                        content=torrent_bytes,
-                        is_paused=False,
-                        download_dir=download_dir,
-                        tag=tags,
-                    )
+                    downloader = min(active_by_client, key=active_by_client.get)
+                    try:
+                        ok, _ = services[downloader].instance.add_torrent(
+                            content=torrent_bytes, is_paused=False,
+                            download_dir=client_paths[downloader], tag=tags,
+                        )
+                    except Exception:
+                        ok = False
                     if ok:
+                        active_by_client[downloader] += 1
+                        entry["downloader"] = downloader
                         self._mteam_store.record_pushed(
                             torrent_id=tid,
                             number=num,
@@ -1765,9 +1819,12 @@ class JavOrganizer(_PluginBase):
                         )
                         items_out.append(entry)
                         logger.info(
-                            f"[JavOrganizer] 已推送馒头种子到 qB: {num} ({size_gb}GB, seeders={seeders}, LTX={feat['is_ltx']}, 中字={feat['has_chinese_sub']})"
+                            f"[JavOrganizer] 已推送馒头种子到 qB [{downloader}]: {num} ({size_gb}GB)"
                         )
                         time.sleep(1.5)
+                    else:
+                        return {"success": False, "error": f"下载器 {downloader} 未确认接种，未改投其他下载器",
+                                "pushed": len(items_out), "items": items_out}
 
                 if len(items_out) >= target_count or page >= total_pages:
                     break
@@ -1778,6 +1835,7 @@ class JavOrganizer(_PluginBase):
                 "dry_run": dry_run,
                 "disk_free_gb": free_gb,
                 "active_qb": active_qb,
+                "active_by_downloader": active_by_client,
                 "allowed_slots": allowed_slots,
                 "scanned_pages": scanned_pages,
                 "pushed": len(items_out) if not dry_run else 0,
@@ -1801,60 +1859,67 @@ class JavOrganizer(_PluginBase):
             if not due_rows:
                 return {"success": True, "checked": 0, "deleted": 0}
 
-            qb = self._get_qb_instance()
-            if not qb:
-                return {"success": False, "error": "qBittorrent 不可用", "checked": len(due_rows)}
-
-            torrents, _ = qb.get_torrents()
-            watch_roots = {w.rstrip("/") for w in self._watch_local_dirs()}
+            services = self._selected_qb_services()
+            if not services or len(services) != len(self._qb_selected_names()):
+                return {"success": False, "error": "所选 qB 下载器不可用，未删种", "checked": 0}
+            queues = self._qb_torrent_rows(services)
+            if queues is None:
+                return {"success": False, "error": "所选 qB 队列不可读，未删种", "checked": 0}
+            try:
+                candidates = []
+                for name, torrents in queues.items():
+                    for torrent in torrents:
+                        raw = str(getattr(torrent, "content_path", "") or "")
+                        if not raw:
+                            continue
+                        mapped = Path(self._qb_path(services[name], name, raw, from_client=True))
+                        if mapped.is_absolute() and ".." not in mapped.parts:
+                            candidates.append((name, torrent, mapped.resolve()))
+            except Exception:
+                return {"success": False, "error": "无法核对 qB 路径，未删种", "checked": 0}
 
             for row in due_rows:
                 checked += 1
                 src_path = str(row["source_path"] or "")
-                if not self._is_in_local_watch(src_path):
+                src = Path(src_path).resolve()
+                if not self._qb_source_allowed(src_path) or not any(
+                    src.is_relative_to(Path(p).resolve()) for p in self._watch_local_dirs()
+                ):
                     self._mteam_store.mark_cleanup(row["id"], "blocked_outside_watch")
                     continue
-
-                matched_hash = None
-                for t in torrents or []:
-                    prog = float(getattr(t, "progress", 0) or 0)
-                    if prog < 0.999:
-                        continue
-                    save_path = str(getattr(t, "save_path", "") or "").rstrip("/")
-                    content_path = str(getattr(t, "content_path", "") or "").rstrip("/")
-                    t_name = str(getattr(t, "name", "") or "")
-                    if not self._is_in_local_watch(save_path or content_path):
-                        continue
-                    if content_path and (
-                        src_path == content_path
-                        or src_path.startswith(content_path + "/")
-                    ):
-                        matched_hash = getattr(t, "hash", None)
-                        break
-                    if save_path and t_name:
-                        joined = f"{save_path}/{t_name}"
-                        if src_path == joined or src_path.startswith(joined + "/"):
-                            matched_hash = getattr(t, "hash", None)
-                            break
-
-                if matched_hash:
-                    if qb.delete_torrents(delete_file=True, ids=[matched_hash]):
-                        self._mteam_store.mark_cleanup(row["id"], "deleted")
-                        deleted += 1
-                        logger.info(f"[JavOrganizer] 已自动删除 qB 种子及本地文件: {row['number']} ({src_path})")
-                        # Clean empty parent subfolder under watch root
-                        parent = Path(src_path).parent
-                        if str(parent).rstrip("/") not in watch_roots and parent.exists():
-                            try:
-                                if not any(parent.iterdir()):
-                                    parent.rmdir()
-                            except Exception:
-                                pass
-                else:
-                    if not Path(src_path).exists():
+                downloader, torrent_hash = row.get("downloader"), str(row.get("torrent_hash") or "").lower()
+                if not downloader or not torrent_hash:
+                    self._mteam_store.mark_cleanup(row["id"], "blocked_missing_identity")
+                    continue
+                if downloader not in services:
+                    continue
+                matches = [(name, t, path) for name, t, path in candidates if src.is_relative_to(path)]
+                if not matches:
+                    if not src.exists():
                         self._mteam_store.mark_cleanup(row["id"], "gone")
-                    elif time.time() - float(row["delete_after"]) > 3600:
-                        self._mteam_store.mark_cleanup(row["id"], "unmatched")
+                    continue
+                if len(matches) != 1:
+                    self._mteam_store.mark_cleanup(row["id"], "blocked_shared_path")
+                    continue
+                name, torrent, mapped = matches[0]
+                if (name != downloader or mapped != src or not src.is_file()
+                        or str(getattr(torrent, "hash", "") or "").lower() != torrent_hash):
+                    self._mteam_store.mark_cleanup(row["id"], "blocked_identity_mismatch")
+                    continue
+                if float(getattr(torrent, "progress", 0) or 0) < 0.999:
+                    continue
+                qb = services[downloader].instance
+                try:
+                    files = qb.get_files(torrent_hash)
+                except Exception:
+                    continue
+                if not files or len(files) != 1:
+                    self._mteam_store.mark_cleanup(row["id"], "blocked_unverified_single_file")
+                    continue
+                if qb.delete_torrents(delete_file=True, ids=[torrent_hash]):
+                    self._mteam_store.mark_cleanup(row["id"], "deleted")
+                    deleted += 1
+                    logger.info(f"[JavOrganizer] qB [{downloader}] 已删除核验后的单文件任务: {row['number']} ({src_path})")
 
             return {"success": True, "checked": checked, "deleted": deleted}
         finally:
@@ -2479,6 +2544,17 @@ class JavOrganizer(_PluginBase):
             ],
             "qb": [
                 {
+                    "component": "VSelect",
+                    "props": {
+                        "model": "qb_downloaders", "label": "qBittorrent 下载器",
+                        "items": [{"title": name, "value": name}
+                                  for name in dict.fromkeys([*self._qb_services(), *self._qb_selected_names()])],
+                        "multiple": True, "chips": True, "closableChips": True, "clearable": True,
+                        "hint": "选择 MP 中已启用的 qB，可多选。馒头推种按负载分配，每个种子只发一个下载器；不选则不直接推种或删种。",
+                        "persistentHint": True, "class": "mb-4",
+                    },
+                },
+                {
                     "component": "VRow",
                     "content": [
                         {
@@ -3089,6 +3165,7 @@ class JavOrganizer(_PluginBase):
             "use_mp_proxy": True,
             "proxy": "",
             "watch_local_dirs": "/pt/小姐姐/",
+            "qb_downloaders": [],
             "target_storage": "u115",
             "target_local_root": "",
             "target_115_root": DEFAULT_TARGET_ROOT,
