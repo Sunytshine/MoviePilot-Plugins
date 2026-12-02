@@ -24,7 +24,6 @@ environment:
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
 | [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [成人电影刮削整理](plugins.v3/javorganizer) | v1.0.9 | 多 qB 下载器、AI 模型列表、115 目录按需读取与缓存下拉 |
 
 ## 目录结构
 
@@ -32,15 +31,11 @@ environment:
 MoviePilot-Plugins/
 ├── package.v3.json
 └── plugins.v3/
-    ├── customsitelogin/
-    │   ├── __init__.py
-    │   ├── pyproject.toml
-    │   ├── README.md
-    │   └── models/
-    └── javorganizer/
+    └── customsitelogin/
         ├── __init__.py
+        ├── pyproject.toml
         ├── README.md
-        └── scrapers/
+        └── models/
 ```
 
 刷新插件市场后直接安装或升级“自定义网站自动登录”，以后无需再下载 ZIP 或配置
@@ -52,6 +47,3 @@ v1.8.0 已修复 MoviePilot 自带 `numpy 2.5.2` 与旧版精确依赖要求的�
 
 本仓库不保存 Cookie、UID、CookieCloud KEY/密码、通知 Token、执行历史、检查点、数据库
 或本机绝对路径。安装后请使用自己的凭据，禁止上传或分享 `sources.json`。
-
-安装「成人电影刮削整理」后，先按 [JavOrganizer 安装与配置说明](plugins.v3/javorganizer/README.md)
-填写路径，并用测试目录试跑，再开启 115 监控或其他自动化。
