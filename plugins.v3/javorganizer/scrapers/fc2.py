@@ -1,4 +1,4 @@
-"""FC2 scraper via FC2PPVDB / FC2 official."""
+"""FC2PPVDB scraper. The FC2 official site is a separate fallback source."""
 from __future__ import annotations
 
 import re
@@ -14,13 +14,12 @@ def scrape(client: HttpClient, number: str) -> Optional[JavMetadata]:
         return None
     fid = m.group(1)
 
-    # 1. Try FC2PPVDB
     url = f"https://fc2ppvdb.com/articles/{fid}"
     soup = client.get_soup(url)
     if soup:
         h2 = soup.select_one("h2")
         title = clean_text(h2.get_text() if h2 else "")
-        if title and "404" not in title:
+        if title and not re.search(r"404|not found|login|ログイン|登录|登入", title, re.I):
             img = soup.select_one("img.object-cover, .container img")
             cover_url = img.get("src") if img else ""
             if cover_url and cover_url.startswith("/"):
@@ -60,32 +59,5 @@ def scrape(client: HttpClient, number: str) -> Optional[JavMetadata]:
                 category="fc2",
             )
 
-    # 2. Fallback official adult.contents.fc2.com
-    furl = f"https://adult.contents.fc2.com/article/{fid}/"
-    fsoup = client.get_soup(furl)
-    if not fsoup:
-        return None
-    h3 = fsoup.select_one(".items_article_headerInfo h3") or fsoup.select_one("h3")
-    title = clean_text(h3.get_text() if h3 else "")
-    if not title:
-        return None
-    img = fsoup.select_one(".items_article_MainitemThumb img")
-    cover_url = img.get("src") if img else ""
-    if cover_url and cover_url.startswith("//"):
-        cover_url = "https:" + cover_url
-    seller = fsoup.select_one(".items_article_headerInfo ul li a")
-    studio = clean_text(seller.get_text()) if seller else ""
-    return JavMetadata(
-        number=f"FC2-PPV-{fid}",
-        title=title,
-        original_title=title,
-        studio=studio,
-        maker=studio,
-        genres=["FC2", "素人"],
-        cover_url=cover_url or "",
-        source="fc2",
-        source_url=furl,
-        sources_used=["fc2"],
-        category="fc2",
-    )
+    return None
 

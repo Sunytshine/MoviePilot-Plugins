@@ -21,13 +21,14 @@
     "name": "JavOrganizer",
     "description": "115 云下载与 qB 自动整理：NGi 风格命名分类、ThePornDB 多源刮削、AI 翻译及 NFO/封面生成。",
     "labels": "115,整理,刮削,命名,ThePornDB",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "icon": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png",
     "author": "wei9527633 / Sunytshine",
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
     "level": 1,
     "system_version": ">=3.2.6,<4",
     "history": {
+      "v1.2.1": "新增可选 FC2 官方备用刮削源；普通来源都失败时再尝试 FC2 官方源与 ThePornDB。",
       "v1.2.0": "目录下拉仅保留云下载；支持读取当前 AI 模型、NGi 风格命名与分类规则，并增加 ThePornDB API Key 刮削源。"
     }
   }

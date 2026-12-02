@@ -24,6 +24,7 @@ naming = importlib.import_module("javorganizer.naming")
 router = importlib.import_module("javorganizer.router")
 nfo = importlib.import_module("javorganizer.nfo")
 theporndb = importlib.import_module("javorganizer.scrapers.theporndb")
+fc2_official = importlib.import_module("javorganizer.scrapers.fc2_official")
 translator = importlib.import_module("javorganizer.translator")
 engine_module = importlib.import_module("javorganizer.scrapers.engine")
 
@@ -76,6 +77,8 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(any(node.get("text") == "读取当前 AI 模型列表" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "directory_template" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "theporndb_api_key" for node in nodes))
+        self.assertTrue(any(node.get("props", {}).get("model") == "theporndb_fallback" for node in nodes))
+        self.assertTrue(any(node.get("props", {}).get("model") == "fc2_official_fallback" for node in nodes))
 
     def test_ngi_path_and_custom_classification(self):
         parsed = models.ParsedFile(raw_name="/input/ABC-123-C.mp4", number="ABC-123", has_chinese_sub=True)
@@ -123,10 +126,75 @@ class FeatureTests(unittest.TestCase):
         engine.client = object()
         engine.theporndb_api_key = "key"
         engine.enabled_sources = engine_module.DEFAULT_SOURCES
-        self.assertEqual(engine._route_sources("censored")[0], "theporndb")
+        engine.theporndb_fallback = True
+        engine.fc2_official_fallback = True
+        self.assertEqual(engine._route_sources("censored")[0], "r18dev")
+        self.assertEqual(engine._fallback_sources("fc2"), ["fc2_official", "theporndb"])
+        self.assertEqual(engine._fallback_sources("censored"), ["theporndb"])
         with patch.object(theporndb, "scrape", return_value=models.JavMetadata(number="ABC-123", title="标题")) as scrape:
             self.assertEqual(engine._call_source_once("theporndb", "ABC-123").title, "标题")
             scrape.assert_called_once_with(engine.client, "ABC-123", "key")
+
+    def test_fc2_official_maps_detail_fields_and_rejects_non_detail(self):
+        from bs4 import BeautifulSoup
+
+        html = '''<html><section class="items_article_wrapper">
+          <div data-section="userInfo"><h3><span>FC2-PPV-1234567</span>测试标题</h3></div>
+          <div class="items_article_headerInfo"><ul><li><a>卖家</a></li></ul></div>
+          <div class="items_article_Releasedate"><p>2025/2/3</p></div>
+          <p class="items_article_info">01:23:45</p>
+          <section class="items_article_Contents">商品説明<p>测试简介</p></section>
+          <ul class="items_article_SampleImagesArea"><li><a href="//example.com/cover.jpg">图</a></li></ul>
+          <a class="tag tagTag">剧情</a>
+          <script type="application/ld+json">{"aggregateRating":{"ratingValue":"4.5"}}</script>
+        </section></html>'''
+
+        class Client:
+            def __init__(self, page):
+                self.page = page
+                self.urls = []
+
+            def get_soup(self, url):
+                self.urls.append(url)
+                return BeautifulSoup(self.page, "html.parser")
+
+        client = Client(html)
+        meta = fc2_official.scrape(client, "FC2-PPV-1234567")
+        self.assertEqual(client.urls, ["https://adult.contents.fc2.com/article/1234567/"])
+        self.assertEqual(meta.title, "测试标题")
+        self.assertEqual(meta.release_date, "2025-02-03")
+        self.assertEqual(meta.runtime, 83)
+        self.assertEqual(meta.plot, "测试简介")
+        self.assertEqual(meta.cover_url, "https://example.com/cover.jpg")
+        self.assertEqual(meta.sample_images, ["https://example.com/cover.jpg"])
+        self.assertEqual(meta.rating, 4.5)
+        self.assertIsNone(fc2_official.scrape(Client("<h3>登录</h3>"), "FC2-PPV-1234567"))
+        self.assertIsNone(fc2_official.scrape(Client(html), "ABC-123"))
+
+    def test_fallbacks_run_only_after_primary_sources_fail(self):
+        engine = engine_module.ScraperEngine.__new__(engine_module.ScraperEngine)
+        engine.enabled_sources = ["fc2", "javdb", "javbus"]
+        engine.theporndb_api_key = "key"
+        engine.theporndb_fallback = True
+        engine.fc2_official_fallback = True
+        parsed = models.ParsedFile(raw_name="FC2-PPV-1234567.mp4", number="FC2-PPV-1234567", category="fc2")
+        calls = []
+        def scrape(source, number):
+            calls.append(source)
+            return None if source in ("fc2", "javdb", "javbus") else models.JavMetadata(number=number, title=source, source=source)
+        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=scrape), patch.object(engine, "_aggregate", side_effect=lambda number, category, results: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
+            result = engine.scrape(parsed)
+        self.assertEqual(calls, ["fc2", "javdb", "javbus", "fc2_official", "theporndb"])
+        self.assertEqual(result.title, "fc2_official,theporndb")
+
+        calls.clear()
+        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=lambda source, number: calls.append(source) or models.JavMetadata(number=number, title=source)), patch.object(engine, "_aggregate", side_effect=lambda number, category, results: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
+            engine.scrape(parsed)
+        self.assertEqual(calls, ["fc2", "javdb", "javbus"])
+
+        engine.fc2_official_fallback = False
+        engine.theporndb_fallback = False
+        self.assertEqual(engine._fallback_sources("fc2"), [])
 
     def test_model_lists_use_saved_provider_credentials(self):
         gemini = translator.Translator(provider="gemini", api_key="gem-key", use_mp_proxy=False)

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..models import ActorInfo, JavMetadata, ParsedFile
-from . import avbase, dmm, fc2, javbus, javdb, madou, mgstage, r18dev, theporndb
+from . import avbase, dmm, fc2, fc2_official, javbus, javdb, madou, mgstage, r18dev, theporndb
 from .base import HttpClient
 from .gfriends import GfriendsResolver
 
@@ -36,6 +36,8 @@ class ScraperEngine:
         use_mp_proxy: bool = True,
         javdb_cookie: str = "",
         theporndb_api_key: str = "",
+        theporndb_fallback: bool = True,
+        fc2_official_fallback: bool = True,
         enabled_sources: Optional[List[str]] = None,
         cache_ttl_days: int = 30,
     ):
@@ -45,6 +47,8 @@ class ScraperEngine:
         self.client = HttpClient(proxy=proxy, use_mp_proxy=use_mp_proxy)
         self.javdb_cookie = javdb_cookie or ""
         self.theporndb_api_key = theporndb_api_key or ""
+        self.theporndb_fallback = theporndb_fallback
+        self.fc2_official_fallback = fc2_official_fallback
         self.enabled_sources = enabled_sources or DEFAULT_SOURCES
         self.cache_ttl_sec = max(cache_ttl_days, 1) * 86400
         self.gfriends = GfriendsResolver(self.cache_dir, self.client)
@@ -98,14 +102,22 @@ class ScraperEngine:
         if category == "domestic":
             order = ["madou", "javdb"]
         elif category == "fc2":
-            order = ["theporndb", "fc2", "javdb", "javbus"]
+            order = ["fc2", "javdb", "javbus"]
         elif category == "amateur":
-            order = ["theporndb", "mgstage", "avbase", "javdb", "javbus", "dmm", "r18dev"]
+            order = ["mgstage", "avbase", "javdb", "javbus", "dmm", "r18dev"]
         elif category == "uncensored":
-            order = ["theporndb", "javbus", "javdb", "avbase"]
+            order = ["javbus", "javdb", "avbase"]
         else:
-            order = ["theporndb", "r18dev", "dmm", "javbus", "javdb", "avbase"]
+            order = ["r18dev", "dmm", "javbus", "javdb", "avbase"]
         return [s for s in order if s in self.enabled_sources]
+
+    def _fallback_sources(self, category: str) -> List[str]:
+        sources = []
+        if category == "fc2" and self.fc2_official_fallback:
+            sources.append("fc2_official")
+        if self.theporndb_fallback and self.theporndb_api_key.strip():
+            sources.append("theporndb")
+        return sources
 
     def _call_source_once(self, source: str, number: str) -> Optional[JavMetadata]:
         try:
@@ -127,6 +139,8 @@ class ScraperEngine:
                 return mgstage.scrape(self.client, number)
             if source == "fc2":
                 return fc2.scrape(self.client, number)
+            if source == "fc2_official":
+                return fc2_official.scrape(self.client, number)
         except Exception:
             return None
         return None
@@ -165,12 +179,12 @@ class ScraperEngine:
         merged.original_title = pick_first(["r18dev", "dmm", "mgstage", "javbus", "avbase", "fc2", "madou", "javdb", "theporndb"], "original_title") or ""
         merged.title = pick_first(["madou", "javdb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "fc2"], "title") or merged.original_title
         merged.title_zh = pick_first(["madou", "javdb"], "title_zh") or ""
-        merged.plot = pick_first(["r18dev", "dmm", "mgstage", "avbase", "javdb", "javbus", "madou"], "plot") or ""
+        merged.plot = pick_first(["r18dev", "dmm", "mgstage", "avbase", "javdb", "javbus", "madou", "fc2_official"], "plot") or ""
         if not merged.plot and category in ("censored", "amateur"):
             merged.plot = dmm.fetch_xcity_plot(self.client, number) or dmm.fetch_jav321_plot(self.client, number) or ""
         merged.release_date = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "fc2", "madou", "avbase"], "release_date") or ""
         merged.year = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "fc2", "madou", "avbase"], "year") or ""
-        merged.runtime = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "avbase"], "runtime") or 0
+        merged.runtime = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "avbase", "fc2_official"], "runtime") or 0
         merged.director = pick_first(["r18dev", "dmm", "javbus", "avbase", "javdb"], "director") or ""
         merged.studio = pick_first(["madou", "r18dev", "dmm", "mgstage", "avbase", "javbus", "javdb", "fc2"], "studio") or ""
         merged.maker = pick_first(["madou", "r18dev", "dmm", "mgstage", "avbase", "javbus", "javdb", "fc2"], "maker") or merged.studio
@@ -179,7 +193,7 @@ class ScraperEngine:
         merged.cover_url = ""
         rejected_covers = set()
         # Strictly prefer unwatermarked HD sources first (avoid ps.jpg low-res, DMM now_printing, & javdb watermarked covers)
-        for s in ["theporndb", "r18dev", "dmm", "mgstage", "avbase", "javbus", "madou", "fc2"]:
+        for s in ["theporndb", "r18dev", "dmm", "mgstage", "avbase", "javbus", "madou", "fc2", "fc2_official"]:
             if s in results:
                 cu = results[s].cover_url
                 if cu and not _is_low_res_thumb(cu) and "jdbstatic.com" not in cu.lower() and "javdb" not in cu.lower():
@@ -191,7 +205,7 @@ class ScraperEngine:
         if not merged.cover_url and category in ("censored", "amateur"):
             merged.cover_url = dmm.probe_dmm_cover(self.client, number) or dmm.search_amazon_jp_cover(self.client, number)
         if not merged.cover_url:
-            for s in ["theporndb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "javdb"]:
+            for s in ["theporndb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "fc2_official", "javdb"]:
                 if s in results and results[s].cover_url and results[s].cover_url not in rejected_covers:
                     merged.cover_url = results[s].cover_url
                     break
@@ -205,6 +219,8 @@ class ScraperEngine:
             merged.votes = results["javdb"].votes
         elif "theporndb" in results:
             merged.rating = results["theporndb"].rating
+        elif "fc2_official" in results:
+            merged.rating = results["fc2_official"].rating
 
         # Merge actors deduplicated (normalizing parenthesized aliases & whitespace), enrich with Gfriends avatar
         def _actor_keys(raw_name: str) -> List[str]:
@@ -235,7 +251,7 @@ class ScraperEngine:
             for k in keys:
                 alias_map.setdefault(k, canonical)
 
-        for s in ["theporndb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "fc2"]:
+        for s in ["theporndb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "fc2", "fc2_official"]:
             if s not in results:
                 continue
             for a in results[s].actors:
@@ -259,7 +275,7 @@ class ScraperEngine:
 
         # Merge genres deduplicated
         genres: List[str] = []
-        for s in ["theporndb", "javdb", "r18dev", "dmm", "javbus", "mgstage", "avbase", "fc2"]:
+        for s in ["theporndb", "javdb", "r18dev", "dmm", "javbus", "mgstage", "avbase", "fc2", "fc2_official"]:
             if s not in results:
                 continue
             for g in results[s].genres:
@@ -268,7 +284,7 @@ class ScraperEngine:
         merged.genres = genres[:20]
 
         # Sample images
-        for s in ["theporndb", "r18dev", "dmm", "mgstage", "avbase", "javbus", "javdb"]:
+        for s in ["theporndb", "r18dev", "dmm", "mgstage", "avbase", "javbus", "javdb", "fc2_official"]:
             if s in results and results[s].sample_images:
                 merged.sample_images = results[s].sample_images
                 break
@@ -297,6 +313,12 @@ class ScraperEngine:
                 # Or if we have 2 rich sources with cover, actors, and plot
                 if len(results) >= 2 and any(r.cover_url for r in results.values()) and has_plot:
                     break
+
+        if not results:
+            for src in self._fallback_sources(parsed.category):
+                meta = self._call_source(src, parsed.number)
+                if meta:
+                    results[src] = meta
 
         if not results:
             return None

@@ -55,7 +55,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "wei9527633"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -114,6 +114,8 @@ class JavOrganizer(_PluginBase):
             use_mp_proxy=use_mp_proxy,
             javdb_cookie=str(cfg.get("javdb_cookie", "") or "").strip(),
             theporndb_api_key=str(cfg.get("theporndb_api_key", "") or "").strip(),
+            theporndb_fallback=bool(cfg.get("theporndb_fallback", True)),
+            fc2_official_fallback=bool(cfg.get("fc2_official_fallback", True)),
             enabled_sources=list(sources_raw),
         )
         self._translator = Translator(
@@ -2953,7 +2955,11 @@ class JavOrganizer(_PluginBase):
             _row(
                 _field("VTextField", "javdb_cookie", "JavDB Cookie（可选）", md=12, type="password", autocomplete="new-password", placeholder="仅需登录才可见的条目使用"),
             ),
-            _row(_field("VTextField", "theporndb_api_key", "ThePornDB API Key（可选）", md=12, type="password", autocomplete="new-password", hint="保存后启用 ThePornDB JAV 刮削源；留空跳过", persistentHint=True)),
+            _row(
+                _switch("theporndb_fallback", "启用 ThePornDB 备用刮削", md=6),
+                _switch("fc2_official_fallback", "启用 FC2 官方备用刮削", md=6),
+            ),
+            _row(_field("VTextField", "theporndb_api_key", "ThePornDB API Key（可选）", md=12, type="password", autocomplete="new-password", hint="普通刮削源全部失败时尝试；留空跳过 ThePornDB", persistentHint=True)),
         ]
 
         artwork_sub_tab_panel = [
@@ -3264,6 +3270,8 @@ class JavOrganizer(_PluginBase):
             "ai_api_key": "",
             "ai_base_url": "",
             "theporndb_api_key": "",
+            "theporndb_fallback": True,
+            "fc2_official_fallback": True,
             "plot_translate_mode": "follow_ai",
             "watermark_enabled": True,
             "watermark_style": "pill_row",
