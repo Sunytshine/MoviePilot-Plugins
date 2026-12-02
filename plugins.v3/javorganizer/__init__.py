@@ -39,6 +39,7 @@ from .artwork import (
 from .cloud115 import Cloud115Watcher
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
 from .mteam import MTeamClient, MTeamStore, detect_mteam_features, is_torrent_free
+from .naming import DEFAULT_FOLDER_TEMPLATE, DEFAULT_TITLE_TEMPLATE, DEFAULT_VIDEO_TEMPLATE, OutputNaming
 from .nfo import write_nfo
 from .parser import is_video_file, parse_file
 from .router import DEFAULT_ROUTING_RULES, DEFAULT_TARGET_ROOT, build_target_paths
@@ -56,7 +57,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "成人电影刮削整理"
     plugin_desc = "qB 与 115 转存双入口自动化：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、115 分流上传、OneSTRM 与 Emby 联动。"
     plugin_icon = "mdi-movie-open-star"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "javorganizer_"
@@ -103,6 +104,7 @@ class JavOrganizer(_PluginBase):
             proxy=proxy or None,
             use_mp_proxy=use_mp_proxy,
             javdb_cookie=str(cfg.get("javdb_cookie", "") or "").strip(),
+            theporndb_api_key=str(cfg.get("theporndb_api_key", "") or "").strip(),
             enabled_sources=list(sources_raw),
         )
         self._translator = Translator(
@@ -413,11 +415,13 @@ class JavOrganizer(_PluginBase):
 
     def _qb_target_paths(
         self, parsed: ParsedFile, meta: Optional[JavMetadata], library_root: Optional[str] = None,
+        *, source_path: str = "",
     ) -> Tuple[str, str, str]:
         preserve_suffix = bool(self._config.get("preserve_suffix", True))
+        naming = OutputNaming.from_config(self._config)
         if self._target_storage() == "local":
-            folder = self._local_output_folder(self._local_target_root() / parsed.number)
-            stem = parsed.output_stem if preserve_suffix else f"{parsed.number}{parsed.part_suffix}"
+            folder = self._local_output_folder(self._local_target_root().joinpath(*naming.folder_parts(parsed, meta, source_path)))
+            stem = naming.video_stem(parsed, meta, preserve_suffix, source_path)
             dest = folder / f"{stem}{parsed.ext}"
             rename = str(dest)
             if library_root:
@@ -429,6 +433,7 @@ class JavOrganizer(_PluginBase):
         return build_target_paths(
             parsed=parsed, default_root=self._default_target_root(), raw_rules=self._routing_rules_text(),
             preserve_suffix=preserve_suffix, meta=meta, library_root=library_root,
+            naming=naming, source_path=source_path,
         )
 
     def _cloud115_watch_dirs(self) -> List[str]:
@@ -550,11 +555,16 @@ class JavOrganizer(_PluginBase):
 
         logger.info(f"[JavOrganizer] 补充识别命中番号: {parsed.number} (原标题: {raw_title})")
 
+        try:
+            display_title = OutputNaming.from_config(self._config).display_title(parsed, meta)
+        except ValueError as exc:
+            logger.warn(f"[JavOrganizer] 媒体标题模板未采用: {exc}")
+            display_title = f"{parsed.number} {meta.display_title}".strip()
         data["mediainfo"] = {
             "media_source": "jav",
             "media_id": parsed.number,
             "type": MediaType.MOVIE.value,
-            "title": f"{parsed.number} {meta.display_title}".strip(),
+            "title": display_title,
             "original_title": meta.original_title or meta.title,
             "year": meta.year or "",
             "overview": meta.display_plot,
@@ -588,17 +598,23 @@ class JavOrganizer(_PluginBase):
         ):
             return
         try:
-            _, _, rename_str = self._qb_target_paths(parsed, meta, str(dest_base) if dest_base else None)
-        except (ValueError, OSError, RuntimeError) as exc:
-            logger.warn(f"[JavOrganizer] 本地重命名跳过: {exc}")
-            return
-
-        if Path(rename_str).is_absolute() and dest_base:
+            folder, _, rename_str = self._qb_target_paths(
+                parsed, meta, str(dest_base) if dest_base else None, source_path=source_path)
             if self._target_storage() == "local":
-                logger.warn("[JavOrganizer] MP 整理目录与插件的本地入库目录不一致，保留 MP 原有命名")
-                return
-            stem = parsed.output_stem if self._config.get("preserve_suffix", True) else f"{parsed.number}{parsed.part_suffix}"
-            rename_str = f"{parsed.number}/{stem}{parsed.ext}"
+                if dest_base and Path(rename_str).is_absolute():
+                    logger.warn("[JavOrganizer] MP 整理目录与插件的本地入库目录不一致，保留 MP 原有命名")
+                    return
+            else:
+                if dest_base and PurePosixPath(rename_str).is_absolute():
+                    naming = OutputNaming.from_config(self._config)
+                    stem = naming.video_stem(parsed, meta, bool(self._config.get("preserve_suffix", True)), source_path)
+                    parts = naming.folder_parts(parsed, meta, source_path)
+                    rename_str = PurePosixPath(*parts, f"{stem}{parsed.ext}").as_posix()
+                    folder = str(PurePosixPath(str(dest_base)).joinpath(*parts))
+                self._validated_cloud_destination(folder, allow_invalid_mapping=True)
+        except (ValueError, OSError, RuntimeError) as exc:
+            logger.warn(f"[JavOrganizer] 整理重命名跳过: {exc}")
+            return
 
         ed.updated = True
         ed.updated_str = rename_str
@@ -633,7 +649,8 @@ class JavOrganizer(_PluginBase):
                 return
 
         media_source = getattr(mediainfo, "media_source", None) if mediainfo else None
-        parsed = parse_file(target_item.path, extra_context=Path(src_path).name if src_path else "")
+        # A custom output name may intentionally omit the number.
+        parsed = (parse_file(src_path) if src_path else None) or parse_file(target_item.path)
         if not parsed:
             return
         if media_source != "jav" and not self._is_in_local_watch(src_path):
@@ -691,7 +708,7 @@ class JavOrganizer(_PluginBase):
             if not meta or meta.source == "local":
                 return {"success": False, "reason": "no_online_meta", "number": parsed.number}
 
-            folder_abs, file_abs, _ = self._qb_target_paths(parsed, meta)
+            folder_abs, file_abs, _ = self._qb_target_paths(parsed, meta, source_path=src_path)
             if self._target_storage() == "local":
                 if not any(local_file.resolve().is_relative_to(Path(p).resolve()) for p in self._watch_local_dirs()):
                     return {"success": False, "reason": "source_outside_local_watch"}
@@ -767,6 +784,7 @@ class JavOrganizer(_PluginBase):
         raw_event_data: Optional[Dict[str, Any]] = None,
         cloud_sibling_subs: Optional[List[FileItem]] = None,
         cloud_subtitles_planned: bool = False,
+        naming_source_path: str = "",
     ) -> bool:
         with _POST_LOCK:
             try:
@@ -779,6 +797,7 @@ class JavOrganizer(_PluginBase):
                     raw_event_data=raw_event_data,
                     cloud_sibling_subs=cloud_sibling_subs,
                     cloud_subtitles_planned=cloud_subtitles_planned,
+                    naming_source_path=naming_source_path,
                 )
                 return True
             except Exception as e:
@@ -806,6 +825,7 @@ class JavOrganizer(_PluginBase):
         raw_event_data: Optional[Dict[str, Any]] = None,
         cloud_sibling_subs: Optional[List[FileItem]] = None,
         cloud_subtitles_planned: bool = False,
+        naming_source_path: str = "",
     ) -> None:
         storagechain = StorageChain()
         parsed = self._enrich_parsed_from_mteam(parsed)
@@ -819,6 +839,7 @@ class JavOrganizer(_PluginBase):
             stem = Path(target_item.path).stem
 
         meta = self._scrape_and_translate(parsed) or JavMetadata(number=parsed.number, title=parsed.number)
+        naming = OutputNaming.from_config(self._config)
 
         with tempfile.TemporaryDirectory(prefix="javorg_") as tmpdir:
             tmp = Path(tmpdir)
@@ -869,10 +890,17 @@ class JavOrganizer(_PluginBase):
                 watermark_custom_font=str(self._config.get("watermark_custom_font", "") or "").strip(),
                 proxy=str(self._config.get("proxy", "") or "").strip() or None,
                 use_mp_proxy=bool(self._config.get("use_mp_proxy", True)),
+                image_prefix=naming.image_prefix,
             )
 
             # 3. NFO
-            nfo_path = write_nfo(tmp, stem=stem, meta=meta, parsed=parsed)
+            try:
+                display_title = naming.display_title(parsed, meta, naming_source_path or str(source_video or ""))
+            except ValueError as exc:
+                logger.warn(f"[JavOrganizer] 媒体标题模板未采用: {exc}")
+                display_title = OutputNaming().display_title(parsed, meta)
+            nfo_path = write_nfo(tmp, stem=stem, meta=meta, parsed=parsed,
+                                 display_title=display_title, image_prefix=naming.image_prefix)
 
             # Collect all files to upload & mirror
             generated_files: List[Path] = [nfo_path]
@@ -883,6 +911,8 @@ class JavOrganizer(_PluginBase):
             # 4. Upload to 115 target folder
             if is_local:
                 for gf in generated_files:
+                    if not naming.image_prefix and gf in art_files.values() and (local_folder / gf.name).exists():
+                        continue
                     if not storagechain.upload_file(target_diritem, gf, gf.name):
                         raise OSError(f"无法写入本地侧车文件 {gf.name}")
             else:
@@ -920,7 +950,7 @@ class JavOrganizer(_PluginBase):
         # 7. Delayed Emby Refresh + Actor Portrait Sync
         if bool(self._config.get("emby_refresh_enabled", False)):
             delay_sec = max(0, int(self._config.get("emby_refresh_delay", 10) or 10))
-            threading.Timer(delay_sec, self._refresh_emby, args=(target_item, meta.actors, meta)).start()
+            threading.Timer(delay_sec, self._refresh_emby, args=(target_item, meta.actors, meta, display_title)).start()
 
         sub_src = sub_res.source if sub_res else ("cloud_sibling" if cloud_sibling_subs else "")
         self._add_history(
@@ -1174,6 +1204,7 @@ class JavOrganizer(_PluginBase):
         target_item: FileItem,
         actors: Optional[List[ActorInfo]] = None,
         meta: Optional[JavMetadata] = None,
+        display_title: str = "",
     ) -> None:
         try:
             selected_libs = self._config.get("emby_libraries") or []
@@ -1200,14 +1231,14 @@ class JavOrganizer(_PluginBase):
                     inst.refresh_root_library()
                     logger.info(f"[JavOrganizer] 已触发媒体服务器 {name} 根目录刷新")
             if meta:
-                self._sync_emby_item_metadata(target_item, meta)
+                self._sync_emby_item_metadata(target_item, meta, display_title)
             if actors:
                 time.sleep(4)
                 self._sync_emby_actor_images(actors)
         except Exception as e:
             logger.warn(f"[JavOrganizer] 刷新 Emby 失败: {e}")
 
-    def _sync_emby_item_metadata(self, target_item: FileItem, meta: JavMetadata) -> None:
+    def _sync_emby_item_metadata(self, target_item: FileItem, meta: JavMetadata, display_title: str = "") -> None:
         host, apikey = self._get_emby_credentials()
         if not host or not apikey:
             return
@@ -1222,14 +1253,15 @@ class JavOrganizer(_PluginBase):
                 f"{host}/emby/Users/{uid}/Items?Recursive=true&SearchTerm={_up.quote(meta.number)}&Fields=Path,Overview&api_key={apikey}",
                 timeout=10,
             ).json()
-            target_stem = Path(target_item.path).stem
-            for it in search.get("Items") or []:
-                p = str(it.get("Path") or "")
-                if meta.number in p or (target_stem and target_stem in p):
+            target = PurePosixPath(target_item.path.replace("\\", "/")).with_suffix("")
+            matches = [it for it in search.get("Items") or [] if it.get("Path") and
+                       PurePosixPath(it["Path"].replace("\\", "/")).with_suffix("") == target]
+            for it in matches[:1] if len(matches) == 1 else []:
+                if it.get("Id"):
                     item_id = it.get("Id")
                     full = requests.get(f"{host}/emby/Users/{uid}/Items/{item_id}?api_key={apikey}", timeout=10).json()
                     title = meta.display_title
-                    full["Name"] = f"{meta.number} {title}" if not title.startswith(meta.number) else title
+                    full["Name"] = display_title or (f"{meta.number} {title}" if not title.startswith(meta.number) else title)
                     if meta.display_plot:
                         full["Overview"] = meta.display_plot
                     requests.post(f"{host}/emby/Items/{item_id}?api_key={apikey}", json=full, timeout=10)
@@ -1287,6 +1319,7 @@ class JavOrganizer(_PluginBase):
             parsed=parsed, default_root=paired_target or self._default_target_root(),
             raw_rules="" if paired_target is not None else self._routing_rules_text(),
             preserve_suffix=bool(self._config.get("preserve_suffix", True)), meta=meta,
+            naming=OutputNaming.from_config(self._config), source_path=snapshot["path"],
         )
         target_dir = self._validated_cloud_destination(folder)
         target = safe_cloud_path(filename)
@@ -1356,6 +1389,7 @@ class JavOrganizer(_PluginBase):
                 "115转存", parsed, None, target_item, dest_dir,
                 cloud_sibling_subs=[item for item, _ in matched_subs],
                 cloud_subtitles_planned=len(steps) > 1,
+                naming_source_path=src,
             ):
                 raise TransferReview("视频已确认入库，刮削文件写入未完成；后续只补后处理")
             plan["post_processed"] = True
@@ -1829,13 +1863,13 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # REST API endpoints
     # ------------------------------------------------------------------
-    def api_test_scrape(self, number: str = "START-663", translate: bool = True):
+    def api_test_scrape(self, number: str = "START-663", translate: bool = True, force_refresh: bool = False):
         parsed = parse_file(f"{number}.mp4")
         if not parsed:
             return {"success": False, "message": f"未识别到合法番号: {number}"}
         if not self._scraper:
             self.init_plugin(self._config)
-        meta = self._scrape_and_translate(parsed, force_refresh=False)
+        meta = self._scrape_and_translate(parsed, force_refresh=force_refresh)
         try:
             folder_abs, file_abs, _ = self._qb_target_paths(parsed, meta)
         except (ValueError, OSError, RuntimeError) as exc:
@@ -2076,9 +2110,14 @@ class JavOrganizer(_PluginBase):
     ):
         if not self._scraper or not self._translator:
             self.init_plugin(self._config)
-        parsed = parse_file(f"{stem or number}.mp4")
+        parsed = parse_file(f"{number}.mp4")
+        from_stem = parse_file(f"{stem}.mp4") if stem else None
+        if from_stem and (not parsed or parsed.number == from_stem.number):
+            parsed = from_stem
         if not parsed:
             return {"success": False, "message": f"无法解析番号: {number}"}
+        if stem and (stem.strip() in ("", ".", "..") or any(ch in stem for ch in "/\\:")):
+            return {"success": False, "message": "视频文件名不可包含路径"}
         meta = self._scraper.scrape(parsed, force_refresh=force_scrape)
         if not meta:
             return {"success": False, "message": f"未找到元数据: {number}"}
@@ -2095,6 +2134,11 @@ class JavOrganizer(_PluginBase):
         self._scraper.save_cache(meta)
 
         use_stem = stem or parsed.output_stem
+        naming = OutputNaming.from_config(self._config)
+        try:
+            display_title = naming.display_title(parsed, meta)
+        except ValueError:
+            display_title = OutputNaming().display_title(parsed, meta)
         folder_clean = "/" + folder_115.strip().strip("/")
         sc = StorageChain()
         u115_oper = Cloud115Watcher.get_u115_oper(sc)
@@ -2102,7 +2146,8 @@ class JavOrganizer(_PluginBase):
 
         with tempfile.TemporaryDirectory(prefix="javorg_re_") as td:
             tmp = Path(td)
-            nfo_path = write_nfo(tmp, stem=use_stem, meta=meta, parsed=parsed)
+            nfo_path = write_nfo(tmp, stem=use_stem, meta=meta, parsed=parsed,
+                                 display_title=display_title, image_prefix=naming.image_prefix)
             files_to_upload = [nfo_path]
 
             if refresh_artwork:
@@ -2122,6 +2167,7 @@ class JavOrganizer(_PluginBase):
                     watermark_custom_font=str(self._config.get("watermark_custom_font", "") or "").strip(),
                     proxy=str(self._config.get("proxy", "") or "").strip() or None,
                     use_mp_proxy=bool(self._config.get("use_mp_proxy", True)),
+                    image_prefix=naming.image_prefix,
                 )
                 files_to_upload.extend(art_files.values())
 
@@ -2159,6 +2205,7 @@ class JavOrganizer(_PluginBase):
                 FileItem(storage="u115", path=f"{folder_clean}/{use_stem}.mp4", name=f"{use_stem}.mp4", type="file"),
                 actors=meta.actors,
                 meta=meta,
+                display_title=display_title,
             )
             actors_sync = {"actors": [a.name for a in meta.actors]}
 
@@ -2249,13 +2296,59 @@ class JavOrganizer(_PluginBase):
         return nodes
 
     @staticmethod
+    def _output_naming_form() -> List[dict]:
+        fields = (
+            ("output_folder_template", "目录命名规则", "相对于现有入库根目录；用 / 分层。", "VTextarea", {"rows": 2, "autoGrow": True}),
+            ("output_folder_bytes", "目录最大长度", "每级按 UTF-8 字节计算，0 使用 255。", "VTextField", {"type": "number", "min": 0, "max": 255}),
+            ("output_title_template", "Emby/Plex 标题", "写入 NFO，不改已有文件名。", "VTextField", {}),
+            ("output_video_template", "视频文件名规则", "无需写扩展名。分卷和已启用的特征后缀会保留。", "VTextField", {}),
+            ("output_image_style", "图片命名规则", "不加前缀时，同一目录内的影片共用图片名。", "VSelect", {
+                "items": [{"title": "添加视频文件名前缀（ABC-123-poster.jpg）", "value": "prefix"},
+                          {"title": "不加前缀（poster.jpg）", "value": "plain"}],
+            }),
+            ("output_actor_limit", "演员显示数量上限", "超限时 {actor} 显示「多人作品」；0 使用默认 3 人。", "VTextField", {"type": "number", "min": 0, "max": 100}),
+        )
+        help_rows = [
+            {"component": "p", "text": "基础：{number}；高级：{{ number }}。支持 if/elif/else、in、and/or 及常用过滤器。缺失值在高级语法中可用 default 回退。"},
+            {"component": "code", "props": {"class": "d-block mb-2", "style": {"overflowWrap": "anywhere"}},
+             "text": DEFAULT_FOLDER_TEMPLATE},
+            {"component": "p", "text": "例如：FC2/FC2-PPV-1234567、素人/TEST-001、有演员目录时为 有码/演员甲/ABC-123。"},
+            {"component": "p", "text": "过滤器：default、upper、lower、truncate、split、first、last、replace、trim、length。示例：{{ number | split('-') | first }}。"},
+            {"component": "p", "text": "常用变量：category 分类，number 番号，actor 演员列表，first_actor 首位演员，title 标题，originaltitle 原标题，series 系列，year 年份。"},
+            {"component": "p", "text": "其他变量：series_name、serial_number、first_letter、director、studio、publisher、runtime、release、source_filename（或 filename）、source_path、subtitle、mosaic、resolution。变量值取自可用的解析或刮削结果。"},
+        ]
+        return [{
+            "component": "VExpansionPanels", "props": {"variant": "accordion", "class": "mb-4"},
+            "content": [{
+                "component": "VExpansionPanel",
+                "content": [
+                    {"component": "VExpansionPanelTitle", "text": "查看模板示例和可用变量"},
+                    {"component": "VExpansionPanelText", "content": help_rows},
+                ],
+            }],
+        }] + [{
+            "component": "VRow", "props": {"align": "center", "class": "mb-1"},
+            "content": [
+                {"component": "VCol", "props": {"cols": 12, "md": 5, "class": "pb-0"},
+                 "content": [
+                     {"component": "div", "props": {"class": "font-weight-bold"}, "text": label},
+                     {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": hint},
+                 ]},
+                {"component": "VCol", "props": {"cols": 12, "md": 7},
+                 "content": [{"component": component, "props": {"model": model, "aria-label": label,
+                               "variant": "outlined", "density": "compact", "hideDetails": True, **props}}]},
+            ],
+        } for model, label, hint, component, props in fields]
+
+    @staticmethod
     def _config_layout(sections: Dict[str, List[dict]]) -> List[dict]:
         """Compose the native MoviePilot form without a separate frontend bundle."""
         categories = (
             ("general", "基础设置", "mdi-tune-variant", "插件开关、命名规则、本地镜像与网络代理。"),
             ("qb", "qB 入库", "mdi-folder-move-outline", "配置本地下载入口、入库位置，以及 115 默认目录和分流。"),
             ("cloud", "115 网盘", "mdi-cloud-outline", "设置转存监控、目录配对和手动 Cookie。未使用目录配对时，默认上传目录与分流规则见「qB 入库」。"),
-            ("metadata", "刮削与翻译", "mdi-translate", "设置 AI 服务和简介翻译策略。"),
+            ("naming", "输出命名", "mdi-format-letter-case", "设置整理后的相对目录、媒体标题、视频和图片命名。不会重命名已入库的文件。"),
+            ("metadata", "刮削与翻译", "mdi-translate", "设置可选数据源、AI 服务和简介翻译策略。"),
             ("artwork", "封面与字幕", "mdi-image-multiple-outline", "设置封面角标、预览样式和字幕来源。"),
             ("integrations", "外部联动", "mdi-connection", "管理 JavDB Cookie、OneSTRM 回调和 Emby 刷新。"),
             ("mteam", "馒头与清理", "mdi-download-box-outline", "配置滚动下载、空间限制和整理后自动删种。"),
@@ -2559,12 +2652,24 @@ class JavOrganizer(_PluginBase):
                 },
             ],
             "metadata": [
+                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold mb-2"}, "text": "刮削数据源"},
+                {
+                    "component": "VTextField",
+                    "props": {
+                        "model": "theporndb_api_key", "label": "ThePornDB API Key（可选）",
+                        "type": "password", "autocomplete": "new-password",
+                        "hint": "填写后按番号查询 ThePornDB，用来补充原有数据源；留空禁用。不使用翻译 API Key。",
+                        "persistentHint": True, "class": "mb-5",
+                    },
+                },
+                {"component": "VDivider", "props": {"class": "mb-4"}},
+                {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold mb-2"}, "text": "AI 与简介翻译"},
                 {
                     "component": "VRow",
                     "content": [
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
+                            "props": {"cols": 12, "md": 6},
                             "content": [
                                 {
                                     "component": "VSelect",
@@ -2583,7 +2688,7 @@ class JavOrganizer(_PluginBase):
                         },
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
+                            "props": {"cols": 12, "md": 6},
                             "content": [
                                 {
                                     "component": "VCombobox",
@@ -2598,13 +2703,14 @@ class JavOrganizer(_PluginBase):
                         },
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
+                            "props": {"cols": 12},
                             "content": [
                                 {
                                     "component": "VTextField",
                                     "props": {
                                         "model": "ai_api_key",
-                                        "label": "Gemini / AI API Key（留空用免费翻译）",
+                                        "label": "翻译 API Key",
+                                        "hint": "用于 Gemini / OpenAI 兼容服务；留空使用免费翻译。",
                                         "type": "password",
                                         "autocomplete": "new-password",
                                     },
@@ -2613,7 +2719,7 @@ class JavOrganizer(_PluginBase):
                         },
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 3},
+                            "props": {"cols": 12},
                             "content": [
                                 {
                                     "component": "VTextField",
@@ -2626,7 +2732,7 @@ class JavOrganizer(_PluginBase):
                         },
                         {
                             "component": "VCol",
-                            "props": {"cols": 12, "md": 4},
+                            "props": {"cols": 12},
                             "content": [
                                 {
                                     "component": "VSelect",
@@ -2889,6 +2995,7 @@ class JavOrganizer(_PluginBase):
                     ],
                 },
             ],
+            "naming": self._output_naming_form(),
             "mteam": [
                 {
                     "component": "VRow",
@@ -2984,6 +3091,12 @@ class JavOrganizer(_PluginBase):
         }
         return self._config_layout(sections), {
             "jav_config_panel": "general",
+            "output_folder_template": DEFAULT_FOLDER_TEMPLATE,
+            "output_folder_bytes": 0,
+            "output_title_template": DEFAULT_TITLE_TEMPLATE,
+            "output_video_template": DEFAULT_VIDEO_TEMPLATE,
+            "output_image_style": "prefix",
+            "output_actor_limit": 3,
             "enabled": False,
             "preserve_suffix": True,
             "mirror_local_media": False,
@@ -2997,6 +3110,7 @@ class JavOrganizer(_PluginBase):
             "ai_provider": "gemini",
             "ai_model": DEFAULT_GEMINI_MODEL,
             "ai_api_key": "",
+            "theporndb_api_key": "",
             "ai_base_url": "",
             "plot_translate_mode": "follow_ai",
             "watermark_enabled": True,

@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..models import ActorInfo, JavMetadata, ParsedFile
-from . import avbase, dmm, fc2, javbus, javdb, madou, mgstage, r18dev
+from . import avbase, dmm, fc2, javbus, javdb, madou, mgstage, r18dev, theporndb
 from .base import HttpClient
-from .gfriends import GfriendsResolver
+from .gfriends import GfriendsResolver, actor_alias_keys
 
 _LOW_RES_COVER_RE = re.compile(r"(?:p[st]|_s)\.jpg(?:\?|$)", re.IGNORECASE)
 
@@ -38,12 +38,14 @@ class ScraperEngine:
         javdb_cookie: str = "",
         enabled_sources: Optional[List[str]] = None,
         cache_ttl_days: int = 30,
+        theporndb_api_key: str = "",
     ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "cache.db"
         self.client = HttpClient(proxy=proxy, use_mp_proxy=use_mp_proxy)
         self.javdb_cookie = javdb_cookie or ""
+        self.theporndb_api_key = theporndb_api_key.strip()
         self.enabled_sources = enabled_sources or DEFAULT_SOURCES
         self.cache_ttl_sec = max(cache_ttl_days, 1) * 86400
         self.gfriends = GfriendsResolver(self.cache_dir, self.client)
@@ -124,6 +126,8 @@ class ScraperEngine:
                 return mgstage.scrape(self.client, number)
             if source == "fc2":
                 return fc2.scrape(self.client, number)
+            if source == "theporndb":
+                return theporndb.scrape(self.client, number, self.theporndb_api_key)
         except Exception:
             return None
         return None
@@ -151,7 +155,7 @@ class ScraperEngine:
         merged.title_zh = pick_first(["madou", "javdb"], "title_zh") or ""
         merged.plot = pick_first(["r18dev", "dmm", "mgstage", "javdb", "javbus", "madou"], "plot") or ""
         if not merged.plot and category in ("censored", "amateur"):
-            merged.plot = dmm.fetch_jav321_plot(self.client, number) or ""
+            merged.plot = dmm.fetch_xcity_plot(self.client, number) or dmm.fetch_jav321_plot(self.client, number) or ""
         merged.release_date = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "fc2", "madou", "avbase"], "release_date") or ""
         merged.year = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage", "fc2", "madou", "avbase"], "year") or ""
         merged.runtime = pick_first(["r18dev", "dmm", "javdb", "javbus", "mgstage"], "runtime") or 0
@@ -161,22 +165,36 @@ class ScraperEngine:
         merged.label = pick_first(["r18dev", "dmm", "mgstage", "javbus", "javdb"], "label") or ""
         merged.series = pick_first(["r18dev", "dmm", "mgstage", "javbus", "javdb"], "series") or ""
         merged.cover_url = ""
-        # Strictly prefer unwatermarked HD sources first (avoid ps.jpg low-res & javdb watermarked covers)
-        for s in ["r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2"]:
+        checked_covers = {}
+
+        def valid_art(url):
+            if not url or dmm.placeholder_url(url):
+                return False
+            if dmm.is_dmm_image(url):
+                if url not in checked_covers:
+                    checked_covers[url] = not dmm.is_placeholder_image(self.client.get(url))
+                return checked_covers[url]
+            return True
+
+        # Prefer unwatermarked HD cover sources before the JavDB fallback.
+        for s in ["r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "theporndb"]:
             if s in results:
                 cu = results[s].cover_url
-                if cu and not _is_low_res_thumb(cu) and "jdbstatic.com" not in cu.lower() and "javdb" not in cu.lower():
+                if cu and not _is_low_res_thumb(cu) and "jdbstatic.com" not in cu.lower() and "javdb" not in cu.lower() and valid_art(cu):
                     merged.cover_url = cu
                     break
         if not merged.cover_url and category in ("censored", "amateur"):
             merged.cover_url = dmm.probe_dmm_cover(self.client, number) or dmm.search_amazon_jp_cover(self.client, number)
         if not merged.cover_url:
-            for s in ["r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "javdb"]:
-                if s in results and results[s].cover_url:
+            for s in ["javdb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "theporndb"]:
+                if s in results and valid_art(results[s].cover_url):
                     merged.cover_url = results[s].cover_url
                     break
 
-        merged.poster_url = pick_first(["r18dev", "dmm", "mgstage"], "poster_url") or ""
+        for s in list(dict.fromkeys(["r18dev", "dmm", "mgstage", "theporndb", *results])):
+            if s in results and valid_art(results[s].poster_url):
+                merged.poster_url = results[s].poster_url
+                break
         merged.source_url = pick_first(merged.sources_used, "source_url") or ""
 
         # Rating & votes (prefer JavDB)
@@ -184,28 +202,36 @@ class ScraperEngine:
             merged.rating = results["javdb"].rating
             merged.votes = results["javdb"].votes
 
-        # Merge actors deduplicated, enrich with Gfriends avatar
-        seen_actors = {}
-        for s in ["r18dev", "dmm", "javbus", "javdb", "mgstage", "avbase", "fc2"]:
+        # Use exact/single unambiguous alias matches while preserving primary-source ordering.
+        cast = []
+        aliases: Dict[str, set[int]] = {}
+        for s in ["r18dev", "dmm", "javbus", "mgstage", "avbase", "fc2", "madou", "javdb", "theporndb"]:
             if s not in results:
                 continue
             for a in results[s].actors:
                 name = a.name.strip()
                 if not name:
                     continue
-                if name not in seen_actors:
-                    seen_actors[name] = ActorInfo(name=name, thumb=a.thumb, role=a.role or "女优")
-                elif not seen_actors[name].thumb and a.thumb:
-                    seen_actors[name].thumb = a.thumb
-        for actor in seen_actors.values():
+                keys = actor_alias_keys(name)
+                matches = {entry for key in keys for entry in aliases.get(key, ())}
+                if len(matches) == 1:
+                    index = matches.pop()
+                    if a.thumb and not cast[index].thumb:
+                        cast[index].thumb = a.thumb
+                else:
+                    index = len(cast)
+                    cast.append(ActorInfo(name=name, thumb=a.thumb, role=a.role or "演员"))
+                for key in keys:
+                    aliases.setdefault(key, set()).add(index)
+        for actor in cast:
             gf = self.gfriends.lookup(actor.name)
             if gf:
                 actor.thumb = gf
-        merged.actors = list(seen_actors.values())
+        merged.actors = cast
 
         # Merge genres deduplicated
         genres: List[str] = []
-        for s in ["javdb", "r18dev", "dmm", "javbus", "mgstage", "avbase", "fc2"]:
+        for s in ["javdb", "r18dev", "dmm", "javbus", "mgstage", "avbase", "fc2", "madou", "theporndb"]:
             if s not in results:
                 continue
             for g in results[s].genres:
@@ -240,6 +266,10 @@ class ScraperEngine:
                 # Or if we have 2 rich sources with cover, actors, and plot
                 if len(results) >= 2 and any(r.cover_url for r in results.values()) and has_plot:
                     break
+        if self.theporndb_api_key:
+            supplemental = self._call_source("theporndb", parsed.number)
+            if supplemental:
+                results["theporndb"] = supplemental
 
         if not results:
             return None

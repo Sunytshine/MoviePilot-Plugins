@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -13,12 +15,23 @@ GFRIENDS_TREE_URL = "https://raw.githubusercontent.com/gfriends/gfriends/master/
 GFRIENDS_CDN = "https://raw.githubusercontent.com/gfriends/gfriends/master/Content"
 
 
+def actor_alias_keys(actor_name: str) -> tuple[str, ...]:
+    text = unicodedata.normalize("NFKC", actor_name.strip())
+    base = re.sub(r"\([^()]*\)", " ", text).strip()
+    candidates = (text, base, *re.findall(r"\(([^()]+)\)", text))
+    return tuple(dict.fromkeys(
+        cleaned for name in candidates
+        if (cleaned := re.sub(r"\s+", "", to_simplified(name)).casefold())
+    ))
+
+
 class GfriendsResolver:
     def __init__(self, cache_dir: Path, client: HttpClient):
         self.cache_file = cache_dir / "gfriends_tree.json"
         self.client = client
         self._index: Optional[Dict[str, str]] = None
         self._simp_index: Optional[Dict[str, str]] = None
+        self._alias_index: Dict[str, Optional[str]] = {}
 
     def _load_index(self) -> Dict[str, str]:
         if self._index is not None:
@@ -55,6 +68,11 @@ class GfriendsResolver:
                         simp = to_simplified(stem)
                         if simp and simp not in simp_idx:
                             simp_idx[simp] = url
+                        for key in actor_alias_keys(stem):
+                            if key in self._alias_index and self._alias_index[key] != url:
+                                self._alias_index[key] = None
+                            else:
+                                self._alias_index[key] = url
         self._index = idx
         self._simp_index = simp_idx
         return idx
@@ -67,4 +85,8 @@ class GfriendsResolver:
         if clean in idx:
             return idx[clean]
         simp = to_simplified(clean)
-        return (self._simp_index or {}).get(simp, "")
+        exact = (self._simp_index or {}).get(simp, "")
+        if exact:
+            return exact
+        matches = {url for key in actor_alias_keys(clean) if (url := self._alias_index.get(key))}
+        return next(iter(matches)) if len(matches) == 1 else ""

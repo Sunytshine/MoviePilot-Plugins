@@ -25,7 +25,7 @@ _STATE_LOCK = threading.RLock()
 class CustomSiteLogin(_PluginBase):
     plugin_name = '自定义网站自动登录'
     plugin_desc = '集中管理自定义网站登录、每日奖励与分站点日志，支持 CookieCloud 和手动账号 Cookie。'
-    plugin_version = '1.8.2'
+    plugin_version = '1.8.3'
     plugin_author = 'Sunytshine'
     author_url = 'https://github.com/Sunytshine'
     plugin_icon = 'mdi-web-check'
@@ -253,9 +253,7 @@ class CustomSiteLogin(_PluginBase):
             accounts.parse_site_cookie(cookie, site_id)
             sources = [{'label': core.SITES[site_id]['name'] + ' 手动 Cookie',
                         'manual_cookie': cookie}]
-        else:
-            if site_id != 'chiphell' and not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
-                raise ValueError('local cookie service disabled')
+        elif get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
             sources = [{
                 'label': 'MP 默认 CookieCloud 来源',
                 'key': get_runtime_setting('COOKIECLOUD_KEY') or '',
@@ -263,7 +261,7 @@ class CustomSiteLogin(_PluginBase):
             }]
         # MP CookieCloud contains browser cookies, not a portable UID field.
         # When no pin exists, the authenticated site response supplies the UID.
-        if site_id == 'chiphell' and mode == 'mp' and not get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
+        else:
             sources = []  # Fetch through MoviePilot's configured remote CookieCloud.
         return uid if valid_uid else None, sources
 
@@ -272,7 +270,7 @@ class CustomSiteLogin(_PluginBase):
         manual_specs = [spec for spec in specs if spec.get('manual_cookie')]
         candidates, errors = core.load_candidates(
             cloud_specs, Path(get_runtime_setting('COOKIE_PATH')), self._decrypt,
-            now, core.SITES[site_id]['domains'])
+            now, core.SITES[site_id]['domains']) if cloud_specs else ([], [])
         for spec in manual_specs:
             try:
                 candidates.append(accounts.manual_candidate(spec, now, site_id))
@@ -288,17 +286,16 @@ class CustomSiteLogin(_PluginBase):
         try:
             if not all(get_runtime_setting(key) for key in ('COOKIECLOUD_KEY', 'COOKIECLOUD_PASSWORD')):
                 return [], {'attempted': False, 'found': False, 'reason': 'cloud_not_configured'}
-            if site_id == 'chiphell':
-                if get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
-                    # Re-read the snapshot with its original domain, expiry and path metadata.
-                    _, specs = self._source_specs(site_id)
-                    candidates, errors = self._load_site_candidates(site_id, specs, now)
-                    status = {'attempted': True, 'found': bool(candidates)}
-                    if errors:
-                        status['reason'] = errors[0]['reason']
-                    return candidates, status
-                if not get_runtime_setting('COOKIECLOUD_HOST'):
-                    return [], {'attempted': False, 'found': False, 'reason': 'cloud_not_configured'}
+            if get_runtime_setting('COOKIECLOUD_ENABLE_LOCAL'):
+                # Re-read with original scope and expiry; flattened headers lose this metadata.
+                _, specs = self._source_specs(site_id)
+                candidates, errors = self._load_site_candidates(site_id, specs, now)
+                status = {'attempted': True, 'found': bool(candidates), 'kind': 'local_snapshot'}
+                if errors:
+                    status['reason'] = errors[0]['reason']
+                return candidates, status
+            if not get_runtime_setting('COOKIECLOUD_HOST'):
+                return [], {'attempted': False, 'found': False, 'reason': 'cloud_not_configured'}
             try:
                 from app.sdk._legacy.cookiecloud import CookieCloudHelper
             except ImportError:
@@ -308,9 +305,9 @@ class CustomSiteLogin(_PluginBase):
                 downloaded, core.SITES[site_id]['domains'], site_id, now)
             logger.info('自定义网站自动登录 [{}]：已请求 MP CookieCloud 即时同步，{}'.format(
                 core.SITES[site_id]['name'], '找到可用登录态' if candidates else '未找到可用登录态'))
-            status = {'attempted': True, 'found': bool(candidates)}
-            if site_id == 'chiphell' and not candidates:
-                status['reason'] = 'chiphell_cloud_missing_auth' if downloaded else 'cloud_download_empty'
+            status = {'attempted': True, 'found': bool(candidates), 'kind': 'remote'}
+            if not candidates:
+                status['reason'] = ('chiphell_cloud_missing_auth' if site_id == 'chiphell' else 'dian_missing_portal_token') if downloaded else 'cloud_download_empty'
             return candidates, status
         except Exception as exc:
             logger.warning('自定义网站自动登录 [{}]：MP CookieCloud 即时同步未完成 {}'.format(
@@ -1022,7 +1019,9 @@ class CustomSiteLogin(_PluginBase):
             if result.get('checkin_status'):
                 logger.info('自定义网站自动签到 [色花堂]：' + json.dumps({k:v for k,v in result.items() if k.startswith('checkin_')}, ensure_ascii=False))
             logger.info(f'自定义网站自动登录 [{site["name"]}]：{self._result_text(result)}；检查时间={result["checked_at"]}；来源={result.get("source_label", "无有效来源")}；{site["currency"]}={result.get(site["balance_field"], "未知")}；奖励时间={result.get("reward_time") or "未确认"}')
-            return {'success': bool(result.get('logged_in')) and (not (site_id == 'sehuatang' and (self._checkin_enabled or verify_only)) or bool(result.get('checkin_confirmed'))), 'data': result}
+            success = (bool(result.get('reward_confirmed')) if site_id == 'chiphell' else
+                       bool(result.get('logged_in')) and (not (site_id == 'sehuatang' and (self._checkin_enabled or verify_only)) or bool(result.get('checkin_confirmed'))))
+            return {'success': success, 'data': result}
         except Exception as exc:
             with _STATE_LOCK:
                 if cancelled():
@@ -1061,48 +1060,37 @@ class CustomSiteLogin(_PluginBase):
                 return {'success': True, 'data': {'site_id':'dian115', 'skipped':True,
                                                 'message':'今日签到与所选任务已完成'}}
             candidates, errors = self._load_site_candidates('dian115', specs, self._now())
-            refreshed = False
             refresh_status = {'attempted': False, 'found': False}
-            if self._source_modes.get('dian115') == 'mp' and not candidates:
-                candidates, refresh_status = self._refresh_cookiecloud_candidates(
-                    'dian115', self._now())
-                refreshed = True
             proxy = get_runtime_setting('PROXY_HOST') if self._proxies['dian115'] else None
             if self._proxies['dian115'] and not proxy:
                 raise ValueError('configured proxy missing')
             result = None
             attempts = []
-            for candidate in candidates:
-                if cancelled():
-                    raise InterruptedError('cancelled')
-                result = dian115.run_worker(candidate, uid, proxy, should_stop=cancelled,
-                                           read_only=verify_only, wheel=self._dian_wheel,
-                                           signin_mode=self._dian_signin_mode)
-                attempts.append({'source':candidate['label'], 'status':result.get('status','failed')})
-                # Never repeat a mutation against another CookieCloud source after login succeeded.
-                if result.get('logged_in'):
-                    if self._source_modes.get('dian115') == 'mp':
-                        self._bind_discovered_uid('dian115', result.get('uid'))
-                        uid = self._uids.get('dian115')
-                    break
-            if (result is not None and not result.get('logged_in')
-                    and self._source_modes.get('dian115') == 'mp'
-                    and not refreshed and not cancelled()):
-                fresh, refresh_status = self._refresh_cookiecloud_candidates(
-                    'dian115', self._now())
-                refreshed = True
-                if fresh:
-                    candidate = fresh[0]
+            seen = set()
+
+            def attempt(rows):
+                nonlocal result
+                for candidate in core.distinct_dian_candidates(rows, seen):
+                    if cancelled():
+                        raise InterruptedError('cancelled')
                     result = dian115.run_worker(
                         candidate, uid, proxy, should_stop=cancelled,
                         read_only=verify_only, wheel=self._dian_wheel,
                         signin_mode=self._dian_signin_mode)
                     attempts.append({'source': candidate['label'],
-                                     'status': result.get('status', 'failed')})
-                    candidates = fresh
+                                     'status': result.get('dian_error') or result.get('status', 'failed')})
+                    # Once logged in, the worker may already have submitted a task. Do not try another account.
                     if result.get('logged_in'):
-                        self._bind_discovered_uid('dian115', result.get('uid'))
-                        uid = self._uids.get('dian115')
+                        break
+
+            attempt(candidates)
+            if (not (result and result.get('logged_in'))
+                    and self._source_modes.get('dian115') == 'mp' and not cancelled()):
+                fresh, refresh_status = self._refresh_cookiecloud_candidates('dian115', self._now())
+                before = len(attempts)
+                attempt(fresh)
+                if fresh and len(attempts) == before:
+                    refresh_status['reason'] = 'cloud_same_cookies'
             if result is None:
                 result = dict(site_id='dian115', uid=uid, day=self._now().date().isoformat(),
                     checked_at=self._now().isoformat(), logged_in=False, reward_confirmed=False,
@@ -1112,6 +1100,9 @@ class CustomSiteLogin(_PluginBase):
             with _STATE_LOCK:
                 if cancelled():
                     raise InterruptedError('cancelled')
+                if result.get('logged_in') and self._source_modes.get('dian115') == 'mp':
+                    self._bind_discovered_uid('dian115', result.get('uid'))
+                    uid = self._uids.get('dian115')
                 now = self._now()
                 state = dian115.update_retry_state(
                     self.get_data('dian115_retry_v1') or {}, result, now, uid)
@@ -1796,11 +1787,25 @@ class CustomSiteLogin(_PluginBase):
                   'chiphell_cloud_missing_auth': '即时同步结果中没有 Chiphell 登录凭据',
                   'cloud_download_empty': 'MoviePilot 未返回可用的 CookieCloud 数据',
                   'cloud_not_configured': 'MoviePilot CookieCloud 配置不完整，请核对 Key、加密密码和远程地址（如使用远程）',
-                  'cloud_same_cookies': '即时同步没有取得不同的 Chiphell 登录凭据',
+                  'cloud_same_cookies': '即时同步未取得不同的本站登录凭据',
+                  'dian_no_cookies': '快照里没有未过期的颠影 Cookie',
+                  'dian_missing_portal_token': '未找到可用于颠影登录接口的 portal_token',
+                  'NoCookieCloudSession': '没有可用的颠影 Cookie，未执行签到',
+                  'LoginOrBrowserChallenge': '颠影未返回有效登录态（Cookie 过期或页面未通过核验）',
+                  'PageUnavailable': '颠影页面不可用，请检查网络或代理',
+                  'AccountMismatch': '颠影返回的 UID 与绑定账号不同，未提交任务',
+                  'reward_page_unverified': '已登录，但积分/流水页面未显示可核对的账号',
                   'ReadTimeout': '读取超时', 'ConnectTimeout': '连接超时', 'ConnectionError': '连接失败',
                   'UnicodeDecodeError': 'CookieCloud 解密失败，请核对本机 KEY 与加密密码',
                   'JSONDecodeError': 'CookieCloud 数据解密或解析失败', 'ValueError': '未找到完整有效的本站登录 Cookie，或数据未通过校验'}
-        parts = [x.get('source', '') + '：' + labels.get(x.get('status'), '站点请求未完成') for x in row.get('attempts', [])]
+        def describe(status):
+            code = str(status or '')
+            if code.startswith('HTTP_') and code[5:].isdigit():
+                return '站点返回 HTTP ' + code[5:]
+            return labels.get(code, {'failed': '未通过', 'confirmed': '任务已确认'}.get(code, '站点请求未完成'))
+        parts = [x.get('source', '') + '：' + describe(x.get('status')) for x in row.get('attempts', [])]
+        if row.get('dian_error') and not row.get('attempts'):
+            parts.append(describe(row['dian_error']))
         if row.get('error_type'):
             parts.append('检查未完成：' + labels.get(row['error_type'], '检查异常'))
         parts.extend(x.get('source', '') + '：' + labels.get(x.get('reason'), '来源暂不可用') for x in row.get('source_errors', []))

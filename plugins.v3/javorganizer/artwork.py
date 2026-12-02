@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+from .naming import artwork_filename
+
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ASSETS_FONT = ASSETS_DIR / "font.ttf"
 CUSTOM_FONT_DIRS = [
@@ -462,6 +464,7 @@ def generate_artwork_files(
     watermark_custom_font: str = "",
     proxy: Optional[str] = None,
     use_mp_proxy: bool = True,
+    image_prefix: bool = True,
 ) -> Dict[str, Path]:
     """Download cover/poster, crop poster if needed, apply watermarks, and save JPEG files."""
     out_dir = Path(out_dir)
@@ -475,7 +478,7 @@ def generate_artwork_files(
         return saved
 
     if cover_img:
-        fanart_path = out_dir / f"{stem}-fanart.jpg"
+        fanart_path = out_dir / artwork_filename(stem, "fanart", image_prefix)
         cover_img.save(fanart_path, format="JPEG", quality=95)
         saved["fanart"] = fanart_path
 
@@ -491,7 +494,7 @@ def generate_artwork_files(
             if (watermark_enabled and watermark_thumb and badges)
             else cover_img
         )
-        thumb_path = out_dir / f"{stem}-thumb.jpg"
+        thumb_path = out_dir / artwork_filename(stem, "thumb", image_prefix)
         thumb_img.save(thumb_path, format="JPEG", quality=95)
         saved["thumb"] = thumb_path
 
@@ -512,7 +515,7 @@ def generate_artwork_files(
                 font_id=watermark_font,
                 custom_font=watermark_custom_font,
             )
-        poster_path = out_dir / f"{stem}-poster.jpg"
+        poster_path = out_dir / artwork_filename(stem, "poster", image_prefix)
         poster_img.save(poster_path, format="JPEG", quality=95)
         saved["poster"] = poster_path
 

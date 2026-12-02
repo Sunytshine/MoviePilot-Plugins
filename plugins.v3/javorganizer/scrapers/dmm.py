@@ -1,6 +1,7 @@
 """DMM / FANZA scraper with Amazon JP high-res cover fallback."""
 from __future__ import annotations
 
+import hashlib
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional
@@ -9,6 +10,7 @@ from ..models import ActorInfo, JavMetadata
 from .base import HttpClient, clean_text
 
 FANZA_GQL_URL = "https://api.video.dmm.co.jp/graphql"
+_PLACEHOLDER_DIGEST = "8c6455760bf9c0c487142280fcef1877"
 _FANZA_EXT_QUERY = (
     "query ContentPageData($id: ID!) { "
     "ppvContent(id: $id) { "
@@ -133,6 +135,54 @@ def fetch_jav321_plot(client: HttpClient, number: str) -> str:
     return ""
 
 
+def is_dmm_image(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in ("dmm.co.jp", "dmm.com"))
+
+
+def placeholder_url(url: str) -> bool:
+    return bool(re.search(r"no[-_]?image|now[-_]?printing", urllib.parse.unquote(url), re.I))
+
+
+def is_placeholder_image(response) -> bool:
+    if response is None or response.status_code != 200:
+        return True
+    body = response.content
+    return (not body or placeholder_url(response.url)
+            or hashlib.md5(body, usedforsecurity=False).hexdigest() == _PLACEHOLDER_DIGEST
+            or (is_dmm_image(response.url) and len(body) < 25000))
+
+
+def fetch_xcity_plot(client: HttpClient, number: str) -> str:
+    """Use the synopsis only when the catalog number is present on the detail page."""
+    root = "https://xcity.jp"
+    query = urllib.parse.urlencode({"q": number, "style": "simple"})
+    results = client.get_soup(f"{root}/avod/result/?{query}")
+    if not results:
+        return ""
+    token = r"[-_\s]*".join(re.escape(part) for part in re.split(r"[-_\s]+", number))
+    match = re.compile(r"(?<![A-Z0-9])" + token + r"(?![A-Z0-9])", re.I | re.ASCII)
+    checked = set()
+    for a in results.select('a[href*="/avod/detail/"]'):
+        url = urllib.parse.urljoin(root, a.get("href") or "")
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or parts.netloc != "xcity.jp" or not parts.path.startswith("/avod/detail/") or url in checked:
+            continue
+        checked.add(url)
+        page = client.get_soup(url)
+        if page and match.search(page.get_text(" ", strip=True)):
+            lead = page.select_one("p.lead")
+            text = clean_text(lead.get_text(" ", strip=True) if lead else "")
+            if len(text) > 15:
+                return text
+        if len(checked) >= 3:
+            break
+    return ""
+
+
 def _cid_candidates(number: str) -> List[str]:
     m = re.match(r"^([A-Za-z0-9]+)-(\d+)$", number.strip())
     if not m:
@@ -160,7 +210,7 @@ def probe_dmm_cover(client: HttpClient, number: str) -> str:
     for cid in _cid_candidates(number):
         url = f"https://pics.dmm.co.jp/digital/video/{cid}/{cid}pl.jpg"
         resp = client.get(url)
-        if resp and len(resp.content) > 25000:
+        if not is_placeholder_image(resp):
             return url
     return ""
 

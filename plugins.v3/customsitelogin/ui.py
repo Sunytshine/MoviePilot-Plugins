@@ -51,7 +51,12 @@ def table(headers, rows, *, label):
 
 def state_of(row, today=None):
     if not row or (today and row.get('day') != today):return 'pending','今日待执行' if today else '尚未执行'
-    if not row.get('logged_in'):return 'failed','登录失败'
+    if not row.get('logged_in'):
+        if row.get('dian_error') == 'NoCookieCloudSession':
+            return 'failed','未找到可用 Cookie'
+        if any(item.get('status') in ('uid_mismatch', 'AccountMismatch') for item in row.get('attempts', [])):
+            return 'failed','UID 不一致'
+        return 'failed','登录未通过'
     if row.get('site_id') == 'dian115':
         if row.get('reward_confirmed'):return 'success','签到与所选任务已确认'
         return 'unconfirmed','已登录 · 签到或转盘待完成'
@@ -525,7 +530,7 @@ def page(plugin):
                 day_secondary=f'{row["attempts_count"]} 次执行'
                 if row.get('account_name'):day_secondary=row['account_name']+' · '+day_secondary
                 rendered.append([value(row['day'],day_secondary),value(row['total'],delta(row['total_change'],row.get('previous_total_observed_day'))),value(row['balance'],delta(row['balance_change'],row.get('previous_observed_day'))),
-                    badge('成功，末次失败' if row['logged_in'] and row['latest_failed'] else '登录成功' if row['logged_in'] else '登录失败','failed' if row['latest_failed'] else st),
+                    badge('曾登录，最近未通过' if row['logged_in'] and row['latest_failed'] else '登录成功' if row['logged_in'] else '登录未通过','failed' if row['latest_failed'] else st),
                     badge(row['reward_status'],'success' if st=='success' else 'pending'),button('查看当天',base_params(view,section='runs',day=row['day'],page=1,status='all',record_id=''))])
             headers=['日期','总积分',spec['currency'],'登录','登录奖励','']
             if item['id']=='dian115':
@@ -563,6 +568,10 @@ def page(plugin):
                 details=[node('div',content=[node('h3',text='执行详情',style='font-size:16px;margin:0;'),button('收起',base_params(view,record_id=''))],style='display:flex;justify-content:space-between;align-items:center;'),
                          node('div',text=normal.get('checked_at',''),style=MUTED),badge(label,st),node('p',text='奖励核验：'+(('签到与所选任务已确认' if item['id']=='dian115' else '已确认 +1，'+(normal.get('reward_time') or '')) if selected.get('reward_confirmed') else '尚未取得当天奖励的完整证据'),style='font-size:13px;line-height:1.7;'),
                          node('p',text='执行路径：'+plugin._details(selected),style='font-size:13px;line-height:1.8;overflow-wrap:anywhere;')]
+                if item['id'] == 'chiphell' and not selected.get('reward_confirmed'):
+                    reason = core.SITES['chiphell']['adapter'].REWARD_REASONS.get(selected.get('reward_reason'))
+                    if reason:
+                        details.append(node('p', text=reason + '；站内最近奖励时间：' + (normal.get('reward_time') or '未取得'), style=MUTED))
                 if item['id'] == 'dian115':
                     details += [node('p', text='签到：'+('今日已确认' if selected.get('signin_confirmed') else '未确认')+
                         '；转盘：'+str(selected.get('wheel_used','未知'))+'/'+str(selected.get('wheel_limit',20))+

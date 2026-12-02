@@ -28,7 +28,7 @@ def stamp(value):
 def snapshot_cookies(data, now, domains):
     """Return unexpired cookies for exact target domains from one decrypted upload."""
     cookies = {}
-    for items in data.get('cookie_data', {}).values():
+    for items in (data.get('cookie_data') or {}).values():
         if not isinstance(items, list):
             continue
         for c in items:
@@ -45,16 +45,31 @@ def snapshot_cookies(data, now, domains):
                     continue
             except (ValueError, TypeError, OverflowError):
                 continue
-            cookies[(c['name'], c['domain'], c.get('path') or '/')] = dict(c)
+            domain = raw_domain.lower()
+            if c.get('hostOnly') is True:
+                domain = domain.lstrip('.')
+            elif c.get('hostOnly') is False:
+                domain = '.' + domain.lstrip('.')
+            cookies[(c['name'], domain, c.get('path') or '/')] = dict(c, domain=domain)
     return list(cookies.values())
 
 
 def cookies_complete(cookies, domains):
     if domains == SITES['chiphell']['domains']:
         return chiphell.has_auth_cookie(cookies)
+    if domains == dian115.DOMAINS:
+        return any(dian115.is_portal_token(c) for c in cookies)
     names = {c['name'] for c in cookies}
-    return ('portal_token' in names if 'm.dian115.com' in domains else
-            any(n.endswith('_auth') and n[:-5] + '_saltkey' in names for n in names))
+    return any(n.endswith('_auth') and n[:-5] + '_saltkey' in names for n in names)
+
+
+def distinct_dian_candidates(rows, seen):
+    """Do not run the browser again for the same MADREEL login token."""
+    for row in rows:
+        token = frozenset(c['value'] for c in row['cookies'] if dian115.is_portal_token(c))
+        if token and token not in seen:
+            seen.add(token)
+            yield row
 
 
 def load_candidates(specs, cookie_root, decrypt, now, domains):
@@ -78,6 +93,9 @@ def load_candidates(specs, cookie_root, decrypt, now, domains):
             if not cookies_complete(cookies, domains):
                 if domains == SITES['chiphell']['domains']:
                     errors.append({'source': label, 'reason': 'chiphell_auth_missing' if cookies else 'chiphell_no_cookies'})
+                    continue
+                if domains == dian115.DOMAINS:
+                    errors.append({'source': label, 'reason': 'dian_missing_portal_token' if cookies else 'dian_no_cookies'})
                     continue
                 raise ValueError('missing complete login cookies')
             candidates.append({'label': label, 'updated_at': when.isoformat(), 'cookies': cookies})
@@ -221,7 +239,9 @@ def run_check(site_id, candidates, expected_uid, now, previous=None, session_fac
                             if kind:failure['response_error']=kind
                             attempts.append(failure)
                             raise _ResponseRejected()
-                        if site_id=='chiphell':attempts.append({'source':candidate['label'],'status':'HTTP_'+str(response.status_code) if response.status_code!=200 else 'ResponseTooLarge'})
+                        if site_id == 'chiphell':
+                            attempts.append({'source': candidate['label'], 'status': 'HTTP_' + str(response.status_code) if response.status_code != 200 else 'ResponseTooLarge'})
+                            raise _ResponseRejected()
                         raise ValueError('invalid HTTP response')
                     parsed = adapter.parse_page(response.content)
                     parsed_uid = str(parsed.get('uid') or '')
@@ -255,8 +275,10 @@ def run_check(site_id, candidates, expected_uid, now, previous=None, session_fac
         except _Cancelled:
             return dict(fresh(), status='cancelled')
         except _AccountRejected as exc:
-            verified = {}
-            status = 'uid_mismatch' if isinstance(exc, _UidMismatch) else 'account_not_verified'
+            mismatch = isinstance(exc, _UidMismatch)
+            status = 'uid_mismatch' if mismatch else 'reward_page_unverified' if site_id == 'chiphell' and verified else 'account_not_verified'
+            if mismatch or site_id != 'chiphell':
+                verified = {}
             attempts.append({'source': candidate['label'], 'status': status})
         except _ResponseRejected:
             pass
@@ -272,6 +294,8 @@ def run_check(site_id, candidates, expected_uid, now, previous=None, session_fac
         result.update(partial, balance_change=balance_change(
             partial.get(SITES[site_id]['balance_field']), actual_uid=partial.get('uid')),
             total_change=balance_change(partial.get('total'), 'total', partial.get('uid')))
+        if site_id == 'chiphell':
+            result['reward_reason'] = 'reward_pages_unavailable'
         if site_id == 'sehuatang':
             result['money_change'] = result['balance_change']
     return result

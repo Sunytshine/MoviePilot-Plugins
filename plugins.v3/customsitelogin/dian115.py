@@ -21,6 +21,16 @@ TERMINAL_WHEEL_STATES = {
 }
 
 
+def is_portal_token(cookie):
+    if cookie.get('name') != 'portal_token' or not cookie.get('value'):
+        return False
+    domain = str(cookie.get('domain') or '').lower()
+    if domain not in ('m.dian115.com', '.m.dian115.com', '.dian115.com'):
+        return False
+    path = str(cookie.get('path') or '/')
+    return path == '/' or '/api/portal/me' == path or '/api/portal/me'.startswith(path.rstrip('/') + '/')
+
+
 def wheel_plan(status, points, checkpoint):
     used, maximum, cost = (status.get(k) for k in ('used_today', 'max_plays', 'cost'))
     if any(type(x) is not int for x in (used, maximum, cost, points)) or used < 0 or maximum < 0:

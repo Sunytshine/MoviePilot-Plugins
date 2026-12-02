@@ -9,6 +9,27 @@ from ..models import ActorInfo, JavMetadata
 from .base import HttpClient, clean_text, parse_cookie_string
 
 
+def _read_actor_links(value):
+    found = []
+    for a in value.select("a"):
+        name = clean_text(a.get_text())
+        if not name:
+            continue
+        classes = set(a.get("class") or ())
+        marker = a.find_next_sibling()
+        if marker and marker.name == "strong":
+            classes.update(marker.get("class") or ())
+            symbol = clean_text(marker.get_text())
+        else:
+            symbol = ""
+        male = bool(classes & {"actor-male", "male"}) or "♂" in symbol
+        female = bool(classes & {"actor-female", "female"}) or "♀" in symbol
+        if not male:
+            found.append((name, female))
+    preferred = [name for name, female in found if female]
+    return list(dict.fromkeys(preferred or [name for name, _ in found]))
+
+
 def scrape(client: HttpClient, number: str, cookie_str: str = "") -> Optional[JavMetadata]:
     cookies: Dict[str, str] = {"over18": "1", "locale": "zh"}
     cookies.update(parse_cookie_string(cookie_str))
@@ -93,9 +114,8 @@ def scrape(client: HttpClient, number: str, cookie_str: str = "") -> Optional[Ja
                 if g and g not in genres:
                     genres.append(g)
         elif "演員" in k or "演员" in k:
-            for a in val_el.select("a"):
-                aname = clean_text(a.get_text())
-                if aname and not any(x.name == aname for x in actors):
+            for aname in _read_actor_links(val_el):
+                if not any(x.name == aname for x in actors):
                     actors.append(ActorInfo(name=aname, role="女优"))
 
     sample_images = []

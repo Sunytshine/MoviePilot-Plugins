@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List
 
 from .models import JavMetadata, ParsedFile
+from .naming import artwork_filename
 
 
 def _add_sub(parent: ET.Element, tag: str, text: str = "", **attribs) -> ET.Element:
@@ -15,11 +16,11 @@ def _add_sub(parent: ET.Element, tag: str, text: str = "", **attribs) -> ET.Elem
     return el
 
 
-def build_nfo_xml(meta: JavMetadata, parsed: ParsedFile, stem: str) -> str:
+def build_nfo_xml(meta: JavMetadata, parsed: ParsedFile, stem: str, *, display_title: str = "", image_prefix: bool = True) -> str:
     root = ET.Element("movie")
 
     title = meta.display_title
-    _add_sub(root, "title", f"{parsed.number} {title}" if not title.startswith(parsed.number) else title)
+    _add_sub(root, "title", display_title or (f"{parsed.number} {title}" if not title.startswith(parsed.number) else title))
     if meta.original_title:
         _add_sub(root, "originaltitle", meta.original_title)
     _add_sub(root, "sorttitle", parsed.number)
@@ -98,18 +99,17 @@ def build_nfo_xml(meta: JavMetadata, parsed: ParsedFile, stem: str) -> str:
             _add_sub(root, "tag", ft)
             seen_genres.add(ft)
 
-    _add_sub(root, "poster", f"{stem}-poster.jpg")
-    _add_sub(root, "thumb", f"{stem}-thumb.jpg")
-    _add_sub(root, "fanart", f"{stem}-fanart.jpg")
+    for kind in ("poster", "thumb", "fanart"):
+        _add_sub(root, kind, artwork_filename(stem, kind, image_prefix))
 
     ET.indent(root, space="  ")
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     return xml_bytes.decode("utf-8")
 
 
-def write_nfo(out_dir: Path, stem: str, meta: JavMetadata, parsed: ParsedFile) -> Path:
+def write_nfo(out_dir: Path, stem: str, meta: JavMetadata, parsed: ParsedFile, *, display_title: str = "", image_prefix: bool = True) -> Path:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     nfo_path = out_dir / f"{stem}.nfo"
-    nfo_path.write_text(build_nfo_xml(meta, parsed, stem), encoding="utf-8")
+    nfo_path.write_text(build_nfo_xml(meta, parsed, stem, display_title=display_title, image_prefix=image_prefix), encoding="utf-8")
     return nfo_path

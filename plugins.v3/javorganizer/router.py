@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 from typing import List, Optional, Tuple
 
 from .models import JavMetadata, ParsedFile, RoutingRule
+from .naming import OutputNaming
 
 DEFAULT_TARGET_ROOT = "/媒体库/小姐姐/岛国AV/有码"
 DEFAULT_ROUTING_RULES = (
@@ -98,6 +99,8 @@ def build_target_paths(
     preserve_suffix: bool = True,
     meta: Optional[JavMetadata] = None,
     library_root: Optional[str] = None,
+    naming: Optional[OutputNaming] = None,
+    source_path: str = "",
 ) -> Tuple[str, str, str]:
     """
     Returns (target_folder_abs, target_file_abs, rename_str_for_mp).
@@ -105,8 +108,10 @@ def build_target_paths(
     rename_str_for_mp is relative to library_root so MP's ensure_path_within_root passes.
     """
     base_dir = resolve_target_dir(parsed, default_root, raw_rules, meta)
-    stem = parsed.output_stem if preserve_suffix else f"{parsed.number}{parsed.part_suffix}"
-    folder_abs = f"{base_dir}/{parsed.number}"
+    parts = naming.folder_parts(parsed, meta, source_path) if naming else (parsed.number,)
+    stem = (naming.video_stem(parsed, meta, preserve_suffix, source_path) if naming else
+            parsed.output_stem if preserve_suffix else f"{parsed.number}{parsed.part_suffix}")
+    folder_abs = str(PurePosixPath(base_dir).joinpath(*parts))
     file_abs = f"{folder_abs}/{stem}{parsed.ext}"
 
     rename_str = file_abs
