@@ -47,6 +47,61 @@ download_status = importlib.import_module("javorganizer.download_status")
 
 
 class DownloadStatusTests(unittest.TestCase):
+    def test_qb_poll_handles_new_completed_file_only_after_qb_and_size_agree(self):
+        source = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf8"))
+        methods = next(n for n in source.body if getattr(n, "name", "") == "JavOrganizer").body
+        poll = next(n for n in methods if getattr(n, "name", "") == "run_stranded_rescue")
+        namespace = {
+            "Any": Any, "Dict": Dict, "threading": types.SimpleNamespace(Lock=Lock), "time": time, "logger": Mock(),
+            "scan_completed_videos": download_status.scan_completed_videos, "verified_size": download_status.verified_size,
+            "within": ed2k.within, "parse_file": parser.parse_file,
+        }
+        exec(compile(ast.Module(body=[poll], type_ignores=[]), "<test qb poll>", "exec"), namespace)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            names = ["SSPD-149.mp4", "ABF-399.mp4", "SIVR-530.mp4", "JUR-876.mp4", "NMSL-036.mp4"]
+            for name in names:
+                (root / name).write_bytes(b"data")
+            def torrent(i, **status):
+                return {"hash": str(i), "save_path": str(root), "content_path": str(root / names[i]),
+                        "progress": 1.0, "amount_left": 0, "completion_on": int(time.time()), **status}
+
+            qb = Mock()
+            qb.get_completed_torrents.return_value = [
+                torrent(0), torrent(1), torrent(2, state="checkingUP"), torrent(3), torrent(4),
+            ]
+            qb.get_completed_torrents.return_value[4]["amount_left"] = 1
+            qb.get_files.side_effect = lambda h: [{"name": names[int(h)], "size": 5 if h == "1" else 4,
+                                                   "progress": 0.9 if h == "3" else 1.0}]
+            process = Mock(return_value={"success": True, "number": "SSPD-149"})
+            settled = Mock(side_effect=lambda p, min_age_sec: min_age_sec == 0)
+            fake = types.SimpleNamespace(
+                _enabled=True, _scraper=True, _translator=True, _rescue_lock=Lock(), _rescue_inflight=set(),
+                _file_filter=file_filter.FileFilter({"file_min_size_mb": 0}), _done_video_keys=set,
+                _get_qb_services=lambda **kwargs: [("qB", qb)], _ed2k_watch_roots=lambda: (root,),
+                _is_in_local_watch=lambda p: True, _matches_local_file=lambda f: f.is_file(),
+                _is_file_settled=settled, _organize_key=lambda p: (p.number, p.part_suffix),
+                _direct_transfer_local_file=process,
+            )
+            summary = namespace["run_stranded_rescue"](fake)
+            process.assert_called_once_with(root / names[0], expected_size=4)
+            settled.assert_called_once_with(root / names[0], min_age_sec=0)
+            self.assertEqual((summary["processed"], summary["unavailable"]), (1, 1))
+
+    def test_plain_local_scan_reserves_incomplete_qb_files_and_pauses_on_read_error(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            qb = Mock()
+            content = root / "partly-downloaded"
+            qb.get_torrents.return_value = ([{"save_path": str(root), "content_path": str(content),
+                                             "progress": 0.4}], False)
+            paths, warnings = download_status.qb_owned_paths([("qB", qb)], (root,))
+            self.assertEqual(paths, {content})
+            self.assertFalse(warnings)
+            qb.get_torrents.return_value = ([], True)
+            _, warnings = download_status.qb_owned_paths([("qB", qb)], (root,))
+            self.assertTrue(warnings)
+
     def test_reports_exact_file_history_ed2k_and_active_stage(self):
         import sqlite3
         from contextlib import closing

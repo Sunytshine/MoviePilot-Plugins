@@ -24,7 +24,7 @@ environment:
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
 | [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [JavOrganizer 使用说明](plugins.v3/javorganizer/README.md) | v1.2.10 | 115 与本地入库、已完成视频的整理查询、文件筛选、实时命名预览、qB ED2K 月报 |
+| [JavOrganizer 使用说明](plugins.v3/javorganizer/README.md) | v1.2.11 | 115 与本地入库、qB 完成检测、整理状态查询、文件筛选、实时命名预览、ED2K 月报 |
 
 ## 目录结构
 
