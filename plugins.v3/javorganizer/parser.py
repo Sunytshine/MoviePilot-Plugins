@@ -1,16 +1,14 @@
 """JAV number extraction, normalization, and feature suffix parsing."""
 from __future__ import annotations
 
-import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Tuple
 
 from .models import ParsedFile
+from .file_filter import DEFAULT_EXTENSIONS, FileFilter
 
-VIDEO_EXTS = {
-    ".mp4", ".mkv", ".avi", ".wmv", ".mov", ".flv", ".ts", ".m2ts", ".rmvb", ".webm", ".iso"
-}
+VIDEO_EXTS = frozenset("." + ext for ext in DEFAULT_EXTENSIONS)
 
 # Patterns that strongly indicate non-JAV regular TV/movies
 NON_JAV_RE = re.compile(
@@ -96,8 +94,8 @@ def lookup_domestic_brand(number: str) -> str:
     return DOMESTIC_PREFIX_BRANDS.get(prefix, "其他国产")
 
 
-def is_video_file(path: str | Path) -> bool:
-    return Path(path).suffix.lower() in VIDEO_EXTS
+def is_video_file(path: str | Path, extensions=VIDEO_EXTS) -> bool:
+    return PurePosixPath(str(path).replace("\\", "/")).suffix.lower() in extensions
 
 
 def detect_crack_model(text: str) -> str:
@@ -106,7 +104,7 @@ def detect_crack_model(text: str) -> str:
         return ""
     upper = text.upper()
     patterns = (
-        ("LTX", r"(?:^|[-_.\s\[\(【])LTX(?:[-_.\s\]\)】]|模型|破解|$)"),
+        ("LTX", r"(?:^|[-_.\s\[\(【])(?:LTX|JASNA)(?:[-_.\s\]\)】]|模型|破解|$)"),
         ("TECO", r"(?:^|[-_.\s\[\(【])TECO(?:GAN)?(?:[-_.\s\]\)】]|模型|破解|$)"),
         ("TGP", r"(?:^|[-_.\s\[\(【])(?:TGP|TG[-_]?PLUS)(?:[-_.\s\]\)】]|模型|破解|$)"),
         ("LADEN", r"(?:^|[-_.\s\[\(【])LADE[N]?(?:[-_.\s\]\)】]|模型|破解|$)"),
@@ -121,11 +119,14 @@ def detect_crack_model(text: str) -> str:
     return ""
 
 
-def _extract_features(text: str, category: str) -> Tuple[List[str], str, bool, bool, bool, bool, str, bool, bool, bool]:
+def _extract_features(text: str, category: str, number: str = "", stem: str = "", *,
+                      file_filter: Optional[FileFilter] = None, keyword_text: str = "") -> Tuple[List[str], str, bool, bool, bool, bool, str, bool, bool, bool]:
     upper = text.upper()
     has_sub = False
     is_cracked = False
     crack_model = detect_crack_model(upper)
+    if file_filter and file_filter.is_ltx(keyword_text):
+        crack_model = "LTX"
     is_ltx = crack_model == "LTX"
     is_uncensored = category in ("uncensored", "fc2")
     is_leak = False
@@ -151,7 +152,7 @@ def _extract_features(text: str, category: str) -> Tuple[List[str], str, bool, b
         if not is_ltx:
             tokens.append("UC")
     else:
-        if re.search(r"[-_.\s\[]U(?:[-_.\s\]]|$)", upper) or any(
+        if (file_filter and file_filter.is_cracked(keyword_text)) or re.search(r"[-_.\s\[]U(?:[-_.\s\]]|$)", upper) or any(
             k in upper for k in ("破解", "CRACKED")
         ):
             is_cracked = True
@@ -198,6 +199,16 @@ def _extract_features(text: str, category: str) -> Tuple[List[str], str, bool, b
     pm = re.search(r"[-_.\s]?(?:CD|PART|DISC)[-_.\s]?(\d{1,2})(?:[^0-9]|$)", upper)
     if pm:
         part_suffix = f"-CD{int(pm.group(1))}"
+    elif number and stem:
+        number_pattern = r"[-_\s]*".join(re.escape(part) for part in re.split(r"[-_\s]+", number))
+        m_num = re.search(r"(?:^|[^A-Z0-9])" + number_pattern, stem, re.IGNORECASE)
+        if m_num:
+            pm = re.match(
+                r"^[-_.\s]+([1-9])(?=$|[-_.\s]+(?:$|(?:4K|8K|UHD|FHD|HD|VR|C|U|UC|LTX|JASNA|CH[ST]?|SUB|1080P|2160P|4320P|X26[45]|HEVC|H26[45]|RESTORED|UNCENSORED|LEAK)\b))",
+                stem[m_num.end():], re.IGNORECASE,
+            )
+            if pm:
+                part_suffix = f"-CD{pm.group(1)}"
 
     return tokens, part_suffix, has_sub, is_uncensored, is_cracked, is_ltx, crack_model, is_leak, is_4k, is_8k
 
@@ -282,19 +293,18 @@ def extract_number(text: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-def parse_file(file_path: str | Path, extra_context: str = "") -> Optional[ParsedFile]:
+def parse_file(file_path: str | Path, extra_context: str = "", *, file_filter: Optional[FileFilter] = None) -> Optional[ParsedFile]:
     """Parse a file path (and optional parent folder / title context) into ParsedFile."""
-    p = Path(file_path)
+    path = str(file_path).replace("\\", "/")
+    p = PurePosixPath(path)
     stem = p.stem
     ext = p.suffix or ".mp4"
 
     # Try filename stem first, then parent folder name, then extra_context
-    found = extract_number(stem)
-    combined_ctx = f"{stem} {p.parent.name if p.parent else ''} {extra_context}".strip()
-    if not found and p.parent and p.parent.name:
-        found = extract_number(p.parent.name)
-    if not found and extra_context:
-        found = extract_number(extra_context)
+    clean = file_filter.clean if file_filter else lambda text: text
+    parent, extra = clean(p.parent.name), clean(extra_context)
+    cleaned_stem = clean(stem)
+    found = extract_number(cleaned_stem) or extract_number(parent) or extract_number(extra)
     if not found:
         return None
 
@@ -311,7 +321,8 @@ def parse_file(file_path: str | Path, extra_context: str = "") -> Optional[Parse
         is_leak,
         is_4k,
         is_8k,
-    ) = _extract_features(combined_ctx, category)
+    ) = _extract_features(f"{cleaned_stem} {parent} {extra}", category, number, stem,
+                          file_filter=file_filter, keyword_text=f"{path} {extra_context}")
 
     return ParsedFile(
         raw_name=p.name,

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-from .parser import is_video_file, parse_file
+from .file_filter import FileFilter
+from .parser import parse_file
 from .subtitles import SUB_EXTS
 
 LIFE_HISTORY_URL = "https://life.115.com/api/1.0/web/1.0/life/life_list"
@@ -23,7 +25,7 @@ class Cloud115Watcher:
         self._init_db()
 
     def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cloud115_processed (
@@ -46,14 +48,14 @@ class Cloud115Watcher:
             conn.commit()
 
     def is_processed(self, file_key: str) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM cloud115_processed WHERE file_key = ?", (file_key,)
             ).fetchone()
         return row is not None
 
     def mark_processed(self, file_key: str, src_path: str, dest_path: str, status: str) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO cloud115_processed (file_key, src_path, dest_path, status, created_at) VALUES (?, ?, ?, ?, ?)",
                 (file_key, src_path, dest_path, status, int(time.time())),
@@ -61,12 +63,12 @@ class Cloud115Watcher:
             conn.commit()
 
     def _get_state(self, key: str, default: str = "") -> str:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute("SELECT value FROM cloud115_state WHERE key = ?", (key,)).fetchone()
         return row[0] if row else default
 
     def _set_state(self, key: str, value: str) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute("INSERT OR REPLACE INTO cloud115_state (key, value) VALUES (?, ?)", (key, value))
             conn.commit()
 
@@ -185,6 +187,7 @@ class Cloud115Watcher:
         storagechain: Any,
         watch_dirs: List[str],
         exclude_dirs: List[str],
+        file_filter: Optional[FileFilter] = None,
     ) -> List[Tuple[Any, List[Any], Optional[Any]]]:
         """
         Scan custom 115 watch directories (top-level + 1 sub-level) for unprocessed JAV videos.
@@ -192,6 +195,7 @@ class Cloud115Watcher:
         """
         from app.schemas import FileItem  # type: ignore
 
+        rules = file_filter or FileFilter()
         exclude_set = {e.strip().lower() for e in exclude_dirs if e.strip()}
         candidates: List[Tuple[Any, List[Any], Optional[Any]]] = []
 
@@ -210,12 +214,12 @@ class Cloud115Watcher:
 
             for entry in entries:
                 if entry.type == "file":
-                    if not is_video_file(entry.name):
+                    if not rules.accepts(entry.name, getattr(entry, "size", None)):
                         continue
                     fkey = f"u115:{entry.fileid or entry.path}"
                     if self.is_processed(fkey):
                         continue
-                    if parse_file(entry.path):
+                    if parse_file(entry.path, file_filter=rules):
                         candidates.append((entry, top_subs, None))
                 elif entry.type == "dir":
                     dname = (entry.name or "").strip().lower()
@@ -226,12 +230,12 @@ class Cloud115Watcher:
                     sub_entries = storagechain.list_files(entry, recursion=False) or []
                     sub_subs = [s for s in sub_entries if s.type == "file" and Path(s.name).suffix.lower() in SUB_EXTS]
                     for sf in sub_entries:
-                        if sf.type != "file" or not is_video_file(sf.name):
+                        if sf.type != "file" or not rules.accepts(sf.name, getattr(sf, "size", None)):
                             continue
                         fkey = f"u115:{sf.fileid or sf.path}"
                         if self.is_processed(fkey):
                             continue
-                        if parse_file(sf.path, extra_context=entry.name):
+                        if parse_file(sf.path, extra_context=entry.name, file_filter=rules):
                             candidates.append((sf, sub_subs, entry))
         return candidates
 

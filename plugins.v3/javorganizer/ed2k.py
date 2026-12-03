@@ -18,7 +18,8 @@ from urllib.parse import quote
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .parser import is_video_file, parse_file
+from .file_filter import FileFilter
+from .parser import VIDEO_EXTS, is_video_file, parse_file
 
 PART_SIZE = 9_728_000
 SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -91,8 +92,10 @@ def mapped_file(entry, save_dir: Path, content: Path | None, single: bool):
 
 
 class Ed2kLibrary:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, file_filter: FileFilter | None = None):
         self.path = path
+        self._file_filter = file_filter
+        self._video_extensions = VIDEO_EXTS | (file_filter.extensions if file_filter else frozenset())
         self._lock = threading.Lock()
         with self._connect() as conn:
             conn.executescript("""
@@ -178,11 +181,10 @@ class Ed2kLibrary:
             return None
         return str(torrent_hash), Path(save_text).resolve(), Path(content_text).resolve() if content_text else None
 
-    @staticmethod
-    def _videos(entries, save_dir, content, watch_roots):
+    def _videos(self, entries, save_dir, content, watch_roots):
         for entry in entries:
             mapped = mapped_file(entry, save_dir, content, len(entries) == 1)
-            if mapped and is_video_file(PurePosixPath(mapped[0])) and any(within(mapped[1], root) for root in watch_roots):
+            if mapped and is_video_file(mapped[0], self._video_extensions) and any(within(mapped[1], root) for root in watch_roots):
                 yield entry, *mapped
 
     def verify_before_move(self, services, source: Path, roots: tuple[Path, ...]):
@@ -280,7 +282,7 @@ class Ed2kLibrary:
                             and (not job["torrent_hash"] or job["torrent_hash"] == torrent_hash)
                             and (not moved_only or job["moved_to"])
                         ]
-                        known = parse_file(content.name) if content and is_video_file(content) else None
+                        known = parse_file(content.name, file_filter=self._file_filter) if content and is_video_file(content, self._video_extensions) else None
                         cloud_possible = not moved_only and cloud_jobs and (not known or known.number.upper() in cloud_jobs)
                         if not scope_jobs and not cloud_possible:
                             continue
@@ -292,9 +294,12 @@ class Ed2kLibrary:
                             if float(qb_value(entry, "progress", 0) or 0) < 1:
                                 continue
                             display_name = PurePosixPath(filename).name
-                            parsed = parse_file(display_name, extra_context=str(qb_value(torrent, "name", "") or ""))
+                            parsed = parse_file(display_name, extra_context=str(qb_value(torrent, "name", "") or ""),
+                                                file_filter=self._file_filter)
                             candidates = [job for job in local_jobs.get(source, ()) if job in scope_jobs]
                             same_number = cloud_jobs.get(parsed.number.upper(), []) if parsed and cloud_possible else []
+                            if same_number and self._file_filter and not self._file_filter.accepts(display_name, qb_value(entry, "size")):
+                                same_number = []
                             for job in [*candidates, *same_number]:
                                 try:
                                     size = int(qb_value(entry, "size"))
@@ -335,7 +340,8 @@ class Ed2kLibrary:
         found_source = False
         with self._connect() as conn:
             for entry, filename, file in self._videos(entries, save_dir, content, watch_roots):
-                if file != source and not parse_file(PurePosixPath(filename).name, extra_context=str(qb_value(torrent, "name", "") or "")):
+                if file != source and not parse_file(PurePosixPath(filename).name, extra_context=str(qb_value(torrent, "name", "") or ""),
+                                                     file_filter=self._file_filter):
                     continue
                 found_source |= file == source
                 saved = conn.execute("""
@@ -354,6 +360,14 @@ class Ed2kLibrary:
         if month != "legacy" and not MONTH_RE.fullmatch(month):
             raise ValueError("请选择有效的月份（YYYY-MM）")
         return f"javorganizer-ed2k-{month}.xlsx"
+
+    def report_months(self) -> list[str]:
+        with self._connect() as conn:
+            months = [row[0] for row in conn.execute("SELECT DISTINCT month FROM monthly_links ORDER BY month DESC")
+                      if MONTH_RE.fullmatch(row[0])]
+            if conn.execute("SELECT 1 FROM links LIMIT 1").fetchone():
+                months.append("legacy")
+        return months
 
     def save_report(self, month: str) -> None:
         folder = self.path.parent / "ed2k"

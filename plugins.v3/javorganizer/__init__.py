@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
+import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -11,6 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
@@ -39,6 +44,7 @@ from .artwork import (
 )
 from .cloud115 import Cloud115Watcher
 from .ed2k import Ed2kLibrary, within
+from .file_filter import FILE_FILTER_DEFAULTS, FileFilter
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
 from .mteam import MTeamClient, MTeamRateLimitError, MTeamStore, detect_mteam_features, is_torrent_free
 from .naming import CATEGORY_DEFAULTS, DEFAULT_DIRECTORY_TEMPLATE, DEFAULT_MEDIA_TITLE_TEMPLATE, DEFAULT_SUFFIX_TEMPLATE, DEFAULT_VIDEO_TEMPLATE, MOSAIC_DEFAULTS, media_title, migrate_naming_config
@@ -63,7 +69,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.8"
+    plugin_version = "1.2.9"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -75,8 +81,10 @@ class JavOrganizer(_PluginBase):
         super().__init__()
         self._enabled = False
         self._ed2k: Optional[Ed2kLibrary] = None
+        self._ed2k_download_secret = secrets.token_bytes(32)
         self._ed2k_scan_lock = threading.Lock()
         self._config: Dict[str, Any] = {}
+        self._file_filter = FileFilter()
         self._data_dir = Path("/config/plugins/JavOrganizer")
         self._history_db = self._data_dir / "history.db"
         self._scraper: Optional[ScraperEngine] = None
@@ -97,6 +105,7 @@ class JavOrganizer(_PluginBase):
         self._rescue_inflight: set[str] = set()
         self._rescue_fail_ts: Dict[str, float] = {}
         self._last_115_full_scan: float = 0.0
+        self._last_115_folder_delete: float = 0.0
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -114,9 +123,14 @@ class JavOrganizer(_PluginBase):
 
         cfg = dict(config or {})
         naming_config_migrated = migrate_naming_config(cfg)
+        for old_field in ("qb_space_message", "ed2k_month"):
+            if old_field in cfg:
+                cfg.pop(old_field)
+                naming_config_migrated = True
         self._config = cfg
+        self._file_filter = FileFilter(cfg)
         self._enabled = bool(cfg.get("enabled", False))
-        self._ed2k = Ed2kLibrary(self._data_dir / "ed2k.db") if cfg.get("qb_ed2k_enabled") else None
+        self._ed2k = Ed2kLibrary(self._data_dir / "ed2k.db", self._file_filter) if cfg.get("qb_ed2k_enabled") else None
         if naming_config_migrated:
             self.update_config(cfg)
 
@@ -230,13 +244,6 @@ class JavOrganizer(_PluginBase):
                 "summary": "预览命名规则",
             },
             {
-                "path": "/qb_space",
-                "endpoint": self.api_qb_space,
-                "methods": ["GET"],
-                "auth": "bear",
-                "summary": "读取 qB WebUI 剩余空间",
-            },
-            {
                 "path": "/ed2k_month",
                 "endpoint": self.api_ed2k_month,
                 "methods": ["GET"],
@@ -249,6 +256,13 @@ class JavOrganizer(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "下载 ED2K Excel",
+            },
+            {
+                "path": "/ed2k_page_download.xlsx",
+                "endpoint": self.api_ed2k_page_download,
+                "methods": ["GET"],
+                "allow_anonymous": True,
+                "summary": "凭查看数据页面签发的短期链接下载 ED2K Excel",
             },
             {
                 "path": "/scan_ed2k",
@@ -707,6 +721,15 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # MP Native Chain Hooks: MediaRecognize -> TransferRename -> TransferComplete
     # ------------------------------------------------------------------
+    def _matches_local_file(self, path: Path) -> bool:
+        try:
+            return path.is_file() and self._file_filter.accepts(path, path.stat().st_size)
+        except OSError:
+            return False
+
+    def _matches_cloud_file(self, item: FileItem) -> bool:
+        return item.type == "file" and self._file_filter.accepts(item.name or item.path, getattr(item, "size", None))
+
     @eventmanager.register(ChainEventType.MediaRecognize)
     def handle_media_recognize(self, event: Event):
         if not self._enabled or not event or not event.event_data:
@@ -721,9 +744,13 @@ class JavOrganizer(_PluginBase):
         if not raw_title and not org_str:
             return
 
-        parsed = parse_file(raw_title + ".mp4") if raw_title else None
+        if org_str and self._file_filter.denied_name(org_str):
+            return
+        if raw_title and self._file_filter.denied_name(raw_title):
+            return
+        parsed = parse_file(raw_title + ".mp4", file_filter=self._file_filter) if raw_title else None
         if not parsed and org_str:
-            parsed = parse_file(org_str + ".mp4")
+            parsed = parse_file(org_str + ".mp4", file_filter=self._file_filter)
         if not parsed:
             return
 
@@ -757,7 +784,12 @@ class JavOrganizer(_PluginBase):
         in_watch = self._is_in_local_watch(source_path)
 
         # Only intercept files in watched local AV dirs or explicitly recognized by this plugin
-        parsed = parse_file(source_path or str(rename_dict.get("original_name") or ""))
+        input_name = source_path or str(rename_dict.get("original_name") or "")
+        if not self._file_filter.accepts_name(input_name):
+            return
+        if source_path and Path(source_path).is_file() and not self._matches_local_file(Path(source_path)):
+            return
+        parsed = parse_file(input_name, file_filter=self._file_filter)
         if not parsed:
             return
         if not in_watch and not (self._scraper and self._scraper.get_cached(parsed.number)):
@@ -803,7 +835,14 @@ class JavOrganizer(_PluginBase):
 
         src_path = fileitem.path if fileitem else ""
         media_source = getattr(mediainfo, "media_source", None) if mediainfo else None
-        parsed = parse_file(target_item.path, extra_context=Path(src_path).name if src_path else "")
+        size = getattr(fileitem, "size", None) if fileitem else None
+        if size is None:
+            size = getattr(target_item, "size", None)
+        if not self._file_filter.accepts(src_path or target_item.path, size):
+            return
+        parsed = (parse_file(src_path, file_filter=self._file_filter) if src_path else None) or parse_file(
+            target_item.path, file_filter=self._file_filter,
+        )
         if not parsed:
             return
         if media_source != "jav" and not self._is_in_local_watch(src_path):
@@ -834,12 +873,12 @@ class JavOrganizer(_PluginBase):
         if not src_path or not self._is_in_local_watch(src_path):
             return
         local_file = Path(src_path)
-        if not local_file.is_file() or not is_video_file(local_file):
+        if not self._matches_local_file(local_file):
             return
-        parsed = parse_file(local_file)
+        parsed = parse_file(local_file, file_filter=self._file_filter)
         if not parsed:
             return
-        if parsed.number.upper() in self._done_numbers_from_history():
+        if self._organize_key(parsed) in self._done_video_keys():
             return
         with self._rescue_lock:
             if src_path in self._rescue_inflight:
@@ -853,10 +892,10 @@ class JavOrganizer(_PluginBase):
         res_out: Dict[str, Any] = {"success": False, "reason": "unknown"}
         try:
             with self._rescue_exec_lock:
-                if not local_file.is_file() or not self._is_in_local_watch(src_path):
+                if not self._matches_local_file(local_file) or not self._is_in_local_watch(src_path):
                     res_out = {"success": False, "reason": "invalid_local_file"}
                     return res_out
-                parsed = parse_file(local_file)
+                parsed = parse_file(local_file, file_filter=self._file_filter)
                 if not parsed:
                     res_out = {"success": False, "reason": "not_jav"}
                     return res_out
@@ -1076,7 +1115,7 @@ class JavOrganizer(_PluginBase):
         cloud_sibling_subs: Optional[List[FileItem]] = None,
         moved_source: bool = False,
         verified_qb_file: Optional[tuple] = None,
-    ) -> None:
+    ) -> str:
         is_local = target_item.storage == "local"
         storagechain = None if is_local else StorageChain()
         parsed = self._enrich_parsed_from_mteam(parsed)
@@ -1091,7 +1130,7 @@ class JavOrganizer(_PluginBase):
             sub_res: Optional[SubtitleResult] = None
 
             # 1. Subtitles first (domestic skips online foreign/JAV sub search)
-            if bool(self._config.get("sub_enabled", True)) and self._sub_finder:
+            if bool(self._config.get("sub_enabled", True)) and self._sub_finder and not cloud_sibling_subs:
                 if parsed.category == "domestic":
                     if source_video:
                         sub_res = self._sub_finder._from_local_sibling(source_video, tmp, stem, parsed.number)
@@ -1154,17 +1193,25 @@ class JavOrganizer(_PluginBase):
                         old_dir_item = target_diritem
                         new_dir_item = Cloud115Watcher.ensure_u115_folder(storagechain, desired_folder)
                         if u115_oper and new_dir_item:
-                            if u115_oper.move(target_item, Path(desired_folder), desired_name):
+                            if self._relocate_115(u115_oper, target_item, desired_folder, desired_name):
+                                for subtitle in cloud_sibling_subs or []:
+                                    try:
+                                        suffix = subtitle.name[len(stem):]
+                                        self._relocate_115(u115_oper, subtitle, desired_folder, PurePosixPath(desired_name).stem + suffix)
+                                    except Exception as exc:
+                                        logger.warning(f"[JavOrganizer] 115 字幕改名失败: {exc}")
                                 target_folder = desired_folder
                                 target_item = storagechain.get_item(FileItem(storage="u115", path=desired_file)) or FileItem(
                                     storage="u115", path=desired_file, name=desired_name, type="file",
+                                    fileid=target_item.fileid, size=target_item.size,
                                 )
                                 target_diritem = new_dir_item
                                 logger.info(f"[JavOrganizer] 已按命名规则调整 115 路径: {desired_file}")
                                 if old_dir_item and old_dir_item.path.rstrip('/') != desired_folder.rstrip('/'):
                                     try:
-                                        if not (storagechain.list_files(old_dir_item, recursion=False) or []):
-                                            u115_oper.delete(old_dir_item)
+                                        if (old_dir_item.path.rstrip('/') != self._default_target_root().rstrip('/')
+                                                and storagechain.list_files(old_dir_item, recursion=False) == []):
+                                            self._delete_empty_115_folder(u115_oper, old_dir_item)
                                     except Exception:
                                         pass
 
@@ -1304,6 +1351,8 @@ class JavOrganizer(_PluginBase):
                     )
                     threading.Timer(delay_mins * 60 + 5, self.run_qb_cleanup).start()
                     logger.info(f"[JavOrganizer] 已加入 qB 延迟删种队列 ({delay_mins} 分钟后清理): {source_video}")
+
+        return target_item.path
 
     def _filter_enabled_badges(self, badges: List[str]) -> List[str]:
         allowed_raw = self._config.get("watermark_badges")
@@ -1583,7 +1632,38 @@ class JavOrganizer(_PluginBase):
     # ------------------------------------------------------------------
     # 115 Transfer Watcher Service
     # ------------------------------------------------------------------
-    def run_cloud115_watch(self) -> Dict[str, Any]:
+    @staticmethod
+    def _relocate_115(operator, item: FileItem, folder: str, name: str) -> bool:
+        if PurePosixPath(item.path).parent != PurePosixPath(folder):
+            return operator.move(item, Path(folder), name)
+        if PurePosixPath(item.path).name == name:
+            return True
+        try:
+            current = operator.get_item_strict(Path(item.path))
+            if (not current or not current.fileid or current.type != "file"
+                    or (item.fileid and item.fileid != current.fileid)
+                    or (item.size is not None and item.size != current.size)):
+                return False
+            dest = Path(folder) / name
+            if operator.get_item_strict(dest) or not operator.rename(current, name):
+                return False
+            renamed = operator.get_item_strict(dest)
+            return bool(renamed and renamed.fileid == current.fileid and renamed.size == current.size)
+        except Exception as exc:
+            logger.warning(f"[JavOrganizer] 115 同目录改名无法确认: {exc}")
+            return False
+
+    def _delete_empty_115_folder(self, operator, item):
+        # Call under _U115_LOCK after confirming the folder contains no entries.
+        wait = 1.5 - (time.monotonic() - self._last_115_folder_delete)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return operator.delete(item)
+        finally:
+            self._last_115_folder_delete = time.monotonic()
+
+    def run_cloud115_watch(self, force: bool = False) -> Dict[str, Any]:
         if not self._enabled or not self._watcher or self._target_storage() != "u115":
             return {"skipped": True, "reason": "disabled"}
         if not self._scan_lock.acquire(blocking=False):
@@ -1592,7 +1672,7 @@ class JavOrganizer(_PluginBase):
         summary = {"scanned": 0, "processed": 0, "errors": 0, "life_events": 0, "items": []}
         try:
             cookie = str(self._config.get("cloud115_cookie", "") or "").strip()
-            if cookie:
+            if cookie and not force:
                 evs = self._watcher.poll_life_events(cookie)
                 summary["life_events"] = len(evs)
                 if (
@@ -1614,6 +1694,7 @@ class JavOrganizer(_PluginBase):
                     storagechain=storagechain,
                     watch_dirs=self._cloud115_watch_dirs(),
                     exclude_dirs=self._cloud115_exclude_dirs(),
+                    file_filter=self._file_filter,
                 )
                 self._last_115_full_scan = time.time()
             finally:
@@ -1624,9 +1705,19 @@ class JavOrganizer(_PluginBase):
 
             for video_item, sibling_subs, parent_dir_item in candidates:
                 fkey = f"u115:{video_item.fileid or video_item.path}"
-                parsed = parse_file(video_item.path, extra_context=parent_dir_item.name if parent_dir_item else "")
+                parsed = parse_file(video_item.path, extra_context=parent_dir_item.name if parent_dir_item else "",
+                                    file_filter=self._file_filter)
                 if not parsed:
                     continue
+                parsed = self._enrich_parsed_from_mteam(parsed)
+                video_stem = PurePosixPath(video_item.name).stem.casefold()
+                matching_subs = {}
+                for sub_item in sibling_subs:
+                    sub_stem = PurePosixPath(sub_item.name).stem.casefold()
+                    sub_info = parse_file(sub_item.name, file_filter=self._file_filter)
+                    if (sub_stem == video_stem or sub_stem.startswith(video_stem + ".")
+                            or (sub_info and (sub_info.number, sub_info.part_suffix) == (parsed.number, parsed.part_suffix))):
+                        matching_subs.setdefault(PurePosixPath(sub_item.name).suffix.lower(), sub_item)
 
                 meta = self._scrape_and_translate(parsed)
                 if not meta or meta.source == "local":
@@ -1659,8 +1750,7 @@ class JavOrganizer(_PluginBase):
 
                     # Also move/copy sibling subtitles in 115 folder
                     moved_subs: List[FileItem] = []
-                    for sub_item in sibling_subs:
-                        sub_ext = Path(sub_item.name).suffix.lower()
+                    for sub_ext, sub_item in matching_subs.items():
                         sub_new_name = f"{dest_stem}.chs{sub_ext}"
                         sub_ok = (
                             u115_oper.copy(sub_item, Path(folder_abs), sub_new_name)
@@ -1668,13 +1758,20 @@ class JavOrganizer(_PluginBase):
                             else u115_oper.move(sub_item, Path(folder_abs), sub_new_name)
                         )
                         if sub_ok:
-                            moved_subs.append(sub_item)
+                            sub_path = f"{folder_abs}/{sub_new_name}"
+                            moved_subs.append(storagechain.get_item(FileItem(storage="u115", path=sub_path)) or FileItem(
+                                storage="u115", path=sub_path, name=sub_new_name, type="file",
+                                fileid=sub_item.fileid if mode == "move" else None, size=sub_item.size,
+                            ))
 
                     new_video_item = storagechain.get_item(FileItem(storage="u115", path=file_abs)) or FileItem(
-                        storage="u115", path=file_abs, name=dest_name, type="file"
+                        storage="u115", path=file_abs, name=dest_name, type="file", size=video_item.size,
+                        fileid=video_item.fileid if mode == "move" else None,
                     )
 
-                self._post_process_item(
+                if moved_subs and bool(self._config.get("sub_auto_badge", True)):
+                    parsed.has_chinese_sub = True
+                final_path = self._post_process_item(
                     entry_type="115转存",
                     parsed=parsed,
                     source_video=None,
@@ -1682,23 +1779,23 @@ class JavOrganizer(_PluginBase):
                     target_diritem=dest_dir_item,
                     cloud_sibling_subs=moved_subs,
                 )
-                self._watcher.mark_processed(fkey, video_item.path, file_abs, "done")
+                self._watcher.mark_processed(fkey, video_item.path, final_path, "done")
                 dest_key = f"u115:{new_video_item.fileid or new_video_item.path}"
                 if dest_key != fkey:
-                    self._watcher.mark_processed(dest_key, video_item.path, file_abs, "done")
+                    self._watcher.mark_processed(dest_key, video_item.path, final_path, "done")
 
                 # Clean empty source subfolder after move
                 if mode == "move" and clean_empty and parent_dir_item:
                     with _U115_LOCK:
                         try:
-                            rem = storagechain.list_files(parent_dir_item, recursion=False) or []
-                            if not rem:
-                                u115_oper.delete(parent_dir_item)
+                            rem = storagechain.list_files(parent_dir_item, recursion=False)
+                            if rem == [] and parent_dir_item.path.rstrip('/') != self._default_target_root().rstrip('/'):
+                                self._delete_empty_115_folder(u115_oper, parent_dir_item)
                         except Exception:
                             pass
 
                 summary["processed"] += 1
-                summary["items"].append({"number": parsed.number, "dest": file_abs})
+                summary["items"].append({"number": parsed.number, "dest": final_path})
         finally:
             self._scan_lock.release()
         return summary
@@ -1867,6 +1964,23 @@ class JavOrganizer(_PluginBase):
                 ).fetchall()
             return {str(r[0]).upper() for r in rows if r and r[0]}
         except Exception:
+            return set()
+
+    @staticmethod
+    def _organize_key(parsed: ParsedFile) -> tuple[str, str]:
+        return parsed.number.upper(), parsed.part_suffix.upper()
+
+    def _done_video_keys(self) -> set[tuple[str, str]]:
+        try:
+            with sqlite3.connect(self._history_db) as conn:
+                rows = conn.execute("SELECT DISTINCT number, dest_path FROM organize_history WHERE status = '成功'").fetchall()
+            keys = set()
+            for number, path in rows:
+                if number:
+                    match = re.search(r"-CD[0-9]{1,2}$", PurePosixPath(str(path or "").replace("\\", "/")).stem, re.I)
+                    keys.add((str(number).upper(), match.group(0).upper() if match else ""))
+            return keys
+        except sqlite3.Error:
             return set()
 
     def _ed2k_watch_roots(self) -> tuple[Path, ...]:
@@ -2323,13 +2437,6 @@ class JavOrganizer(_PluginBase):
     def api_ed2k_month(self):
         return {"month": self._ed2k_month()}
 
-    def api_qb_space(self):
-        rows = []
-        for name, qb in self._get_qb_services():
-            free = reported_free_bytes(qb)
-            rows.append({"name": name, "free_gib": round(free / GIB, 1) if free is not None else None})
-        return {"downloaders": rows}
-
     def api_ed2k_export(self, month: str = ""):
         month = month.strip() or self._ed2k_month()
         try:
@@ -2344,6 +2451,50 @@ class JavOrganizer(_PluginBase):
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
         )
+
+    def _ed2k_page_signature(self, month: str, expires: int) -> str:
+        return hmac.new(self._ed2k_download_secret, f"ed2k-xlsx:{month}:{expires}".encode(), hashlib.sha256).hexdigest()
+
+    def api_ed2k_page_download(self, month: str, expires: int, signature: str):
+        now = int(time.time())
+        try:
+            Ed2kLibrary.report_name(month)
+        except ValueError:
+            return Response("无效的报表月份", status_code=400, media_type="text/plain")
+        if (not now <= expires <= now + 600 or len(signature) != 64
+                or not hmac.compare_digest(self._ed2k_page_signature(month, expires).encode(), signature.encode())):
+            return Response("下载链接无效或已过期，请重新打开「查看数据」。", status_code=403, media_type="text/plain",
+                            headers={"Cache-Control": "no-store"})
+        return self.api_ed2k_export(month)
+
+    def _ed2k_page_card(self) -> dict:
+        current = self._ed2k_month()
+        path = self._data_dir / "ed2k.db"
+        try:
+            library = self._ed2k or (Ed2kLibrary(path) if path.is_file() else None)
+            history = [month for month in (library.report_months() if library else []) if month != current]
+        except sqlite3.Error as exc:
+            logger.warning(f"[JavOrganizer] 读取 ED2K 历史月份失败: {exc}")
+            history = []
+        expires = int(time.time()) + 600
+        plugin_id = quote(self.__class__.__name__, safe="")
+
+        def button(month: str, label: str, variant: str) -> dict:
+            signature = self._ed2k_page_signature(month, expires)
+            href = f"/api/v1/plugin/{plugin_id}/ed2k_page_download.xlsx?month={month}&expires={expires}&signature={signature}"
+            return {"component": "VBtn", "props": {"href": href, "variant": variant, "color": "primary", "rel": "noreferrer",
+                         "size": "small", "prependIcon": "mdi-download", "class": "text-none"}, "text": label}
+
+        return {"component": "VCard", "props": {"variant": "outlined", "class": "pa-4 mb-3"}, "content": [
+            {"component": "div", "props": {"class": "text-subtitle-2 mb-2"}, "text": "ED2K 月度报表"},
+            button(current, f"下载月度 ED2K Excel（{current}）", "tonal"),
+            *([{"component": "details", "props": {"class": "mt-3"}, "content": [
+                {"component": "summary", "props": {"class": "text-body-2"}, "text": "选择历史月份"},
+                {"component": "div", "props": {"class": "d-flex flex-wrap ga-2 mt-2"}, "content": [
+                    button(month, "旧版记录（无月份）" if month == "legacy" else month, "outlined") for month in history
+                ]},
+            ]}] if history else []),
+        ]}
 
     def api_naming_preview(self, config: dict):
         from jinja2 import TemplateError
@@ -2423,13 +2574,13 @@ class JavOrganizer(_PluginBase):
 
         summary: Dict[str, Any] = {"success": True, "scanned": 0, "processed": 0, "failed": 0, "items": []}
         try:
-            done_nums = self._done_numbers_from_history()
+            done_keys = self._done_video_keys()
             candidates: List[Path] = []
             for f in self._iter_watched_local_files():
-                if not f.is_file() or not is_video_file(f) or not self._is_file_settled(f):
+                if not self._matches_local_file(f) or not self._is_file_settled(f):
                     continue
-                parsed = parse_file(f)
-                if not parsed or parsed.number.upper() in done_nums:
+                parsed = parse_file(f, file_filter=self._file_filter)
+                if not parsed or self._organize_key(parsed) in done_keys:
                     continue
                 candidates.append(f)
 
@@ -2472,7 +2623,7 @@ class JavOrganizer(_PluginBase):
 
         summary: Dict[str, Any] = {"success": True, "scanned": 0, "processed": 0, "failed": 0, "items": []}
         try:
-            done_nums = self._done_numbers_from_history()
+            done_keys = self._done_video_keys()
             fail_ts = getattr(self, "_rescue_fail_ts", None)
             if not isinstance(fail_ts, dict):
                 fail_ts = {}
@@ -2481,10 +2632,10 @@ class JavOrganizer(_PluginBase):
             now = time.time()
             candidates: List[Path] = []
             for f in self._iter_watched_local_files():
-                if not f.is_file() or not is_video_file(f) or not self._is_file_settled(f, min_age_sec=min_age_sec):
+                if not self._matches_local_file(f) or not self._is_file_settled(f, min_age_sec=min_age_sec):
                     continue
-                parsed = parse_file(f)
-                if not parsed or parsed.number.upper() in done_nums:
+                parsed = parse_file(f, file_filter=self._file_filter)
+                if not parsed or self._organize_key(parsed) in done_keys:
                     continue
                 sp = str(f)
                 if now - float(fail_ts.get(sp, 0.0)) < retry_cooldown_sec:
@@ -2514,8 +2665,8 @@ class JavOrganizer(_PluginBase):
         finally:
             lock.release()
 
-    def api_scan_115(self):
-        return {"success": True, "data": self.run_cloud115_watch()}
+    def api_scan_115(self, force: bool = False):
+        return {"success": True, "data": self.run_cloud115_watch(force=force)}
 
     def api_scan_local(self):
         return {"success": True, "data": self.run_local_watch()}
@@ -2695,7 +2846,7 @@ class JavOrganizer(_PluginBase):
         }
 
     def api_rescue_local(self, number: str = ""):
-        done = self._done_numbers_from_history()
+        done = self._done_video_keys()
         target_num = number.strip().upper()
         candidates: List[Path] = []
         for wdir in self._watch_local_dirs():
@@ -2703,14 +2854,14 @@ class JavOrganizer(_PluginBase):
             if not root.exists():
                 continue
             for f in sorted(root.rglob("*")):
-                if not f.is_file() or not is_video_file(f):
+                if not self._matches_local_file(f):
                     continue
-                p = parse_file(f)
+                p = parse_file(f, file_filter=self._file_filter)
                 if not p:
                     continue
                 if target_num and p.number.upper() != target_num:
                     continue
-                if p.number.upper() in done:
+                if self._organize_key(p) in done:
                     continue
                 candidates.append(f)
 
@@ -2722,7 +2873,7 @@ class JavOrganizer(_PluginBase):
                 if sp in self._rescue_inflight:
                     continue
                 self._rescue_inflight.add(sp)
-            p = parse_file(f)
+            p = parse_file(f, file_filter=self._file_filter)
             launched.append({"number": p.number if p else f.stem, "path": sp})
             to_run.append(f)
 
@@ -2869,16 +3020,16 @@ class JavOrganizer(_PluginBase):
                 clean_path = "/" + raw_dir.strip().strip("/")
                 lp = Path(clean_path)
                 has_local_videos = False
-                if lp.is_file() and is_video_file(lp):
+                if lp.is_file():
                     has_local_videos = True
                 elif lp.is_dir():
                     try:
-                        direct_v = [f for f in lp.iterdir() if f.is_file() and is_video_file(f)]
+                        direct_v = [f for f in lp.iterdir() if f.is_file() and is_video_file(f, self._file_filter.extensions)]
                         if direct_v:
                             has_local_videos = True
                         else:
                             for sub in lp.iterdir():
-                                if sub.is_dir() and any(f.is_file() and is_video_file(f) for f in sub.iterdir()):
+                                if sub.is_dir() and any(f.is_file() and is_video_file(f, self._file_filter.extensions) for f in sub.iterdir()):
                                     has_local_videos = True
                                     break
                     except OSError:
@@ -2892,11 +3043,11 @@ class JavOrganizer(_PluginBase):
                         results.append({"dir": clean_path, "success": False, "reason": "not_found"})
                         continue
                     if lp.is_file():
-                        if is_video_file(lp):
+                        if self._matches_local_file(lp):
                             pdir = str(lp.parent)
                             targets.append((pdir, FileItem(storage="local", type="dir", path=pdir, name=lp.parent.name), FileItem(storage="local", type="file", path=str(lp), name=lp.name), True))
                         continue
-                    direct_videos = sorted([f for f in lp.iterdir() if f.is_file() and is_video_file(f)])
+                    direct_videos = sorted(f for f in lp.iterdir() if self._matches_local_file(f))
                     if direct_videos:
                         dir_fi = FileItem(storage="local", type="dir", path=clean_path, name=lp.name)
                         for v in direct_videos:
@@ -2905,7 +3056,7 @@ class JavOrganizer(_PluginBase):
                         for cdir in sorted([f for f in lp.iterdir() if f.is_dir()]):
                             cpath = str(cdir)
                             cdir_fi = FileItem(storage="local", type="dir", path=cpath, name=cdir.name)
-                            for v in sorted([f for f in cdir.iterdir() if f.is_file() and is_video_file(f)]):
+                            for v in sorted(f for f in cdir.iterdir() if self._matches_local_file(f)):
                                 targets.append((cpath, cdir_fi, FileItem(storage="local", type="file", path=str(v), name=v.name), True))
                     continue
 
@@ -2923,7 +3074,7 @@ class JavOrganizer(_PluginBase):
                         continue
 
                     if item.type != "dir":
-                        if is_video_file(item.name):
+                        if self._matches_cloud_file(item):
                             parent_path = str(PurePosixPath(item.path).parent)
                             parent_item = sc.get_item(FileItem(storage="u115", path=parent_path.rstrip("/") + "/")) or sc.get_item(
                                 FileItem(storage="u115", path=parent_path)
@@ -2933,7 +3084,7 @@ class JavOrganizer(_PluginBase):
                         continue
 
                     entries = sc.list_files(item, recursion=False) or []
-                    direct_videos = [f for f in entries if f.type == "file" and is_video_file(f.name)]
+                    direct_videos = [f for f in entries if self._matches_cloud_file(f)]
                     if direct_videos:
                         for v in direct_videos:
                             targets.append((clean_path, item, v, False))
@@ -2943,7 +3094,7 @@ class JavOrganizer(_PluginBase):
                             cpath = "/" + cdir.path.strip("/")
                             cfiles = sc.list_files(cdir, recursion=False) or []
                             for v in cfiles:
-                                if v.type == "file" and is_video_file(v.name):
+                                if self._matches_cloud_file(v):
                                     targets.append((cpath, cdir, v, False))
                             time.sleep(0.2)
 
@@ -2953,7 +3104,7 @@ class JavOrganizer(_PluginBase):
             for idx, (folder_clean, folder_diritem, video_item, is_local_target) in enumerate(targets):
                 if idx > 0 and not is_local_target:
                     time.sleep(0.5)
-                parsed = parse_file(video_item.name) or parse_file(f"{PurePosixPath(folder_clean).name}.mp4")
+                parsed = parse_file(video_item.path, extra_context=PurePosixPath(folder_clean).name, file_filter=self._file_filter)
                 if apply_override:
                     ov = parse_file(f"{override_clean}.mp4")
                     if parsed:
@@ -3390,14 +3541,17 @@ class JavOrganizer(_PluginBase):
                 props["sm"] = sm
             return {"component": "VCol", "props": props, "content": [item]}
 
-        def _switch(model: str, label: str, md: int = 6) -> dict:
+        def _switch(model: str, label: str, md: int = 6, *, hint: str = "") -> dict:
+            props = {"model": model, "label": label, "color": "primary", "hideDetails": "auto"}
+            if hint:
+                props.update(hint=hint, persistentHint=True)
             return _col(
-                {"component": "VSwitch", "props": {"model": model, "label": label, "color": "primary", "hideDetails": "auto"}},
-                md=md,
+                {"component": "VSwitch", "props": props},
+                md=max(6, md),
                 sm=6,
             )
 
-        def _field(comp: str, model: str, label: str, md: int = 6, **extra: Any) -> dict:
+        def _field(comp: str, model: str, label: str, md: int = 6, *, stacked_label: bool = False, **extra: Any) -> dict:
             props: Dict[str, Any] = {
                 "model": model,
                 "label": label,
@@ -3410,7 +3564,16 @@ class JavOrganizer(_PluginBase):
             props.update(extra)
             if model in preview_fields:
                 props["onUpdate:modelValue"] = _preview_event(model)
-            return _col({"component": comp, "props": props}, md=md)
+            control = {"component": comp, "props": props}
+            if stacked_label:
+                input_id = f"javorganizer-{model}"
+                props.pop("label")
+                props.update({"id": input_id, "aria-label": label})
+                control = {"component": "div", "content": [
+                    {"component": "label", "props": {"for": input_id, "class": "d-block text-body-2 font-weight-medium mb-1"}, "text": label},
+                    control,
+                ]}
+            return _col(control, md=md)
 
         def _row(*cols: dict) -> dict:
             return {"component": "VRow", "props": {"dense": True, "class": "mb-1"}, "content": list(cols)}
@@ -3455,6 +3618,7 @@ class JavOrganizer(_PluginBase):
             ("base_tab", "基础设置", "mdi-tune-variant"),
             ("naming_tab", "命名与分类", "mdi-tag-outline"),
             ("qb_tab", "qB 与本地入库", "mdi-folder-move-outline"),
+            ("filter_tab", "文件筛选", "mdi-filter-outline"),
             ("cloud115_tab", "115 网盘", "mdi-cloud-outline"),
             ("scrape_ai_tab", "刮削与翻译", "mdi-translate"),
             ("artwork_sub_tab", "封面与字幕", "mdi-image-multiple-outline"),
@@ -3498,15 +3662,17 @@ class JavOrganizer(_PluginBase):
         ]
 
         base_tab_panel = [
-            *_section_header("基础设置", "管理插件主开关、输出命名后缀、默认目标入库目录及海外站点代理策略。"),
+            *_section_header("基础设置", "设置媒体库目录、115 本地镜像和网络代理。"),
             _row(
-                _switch("enabled", "启用插件", md=3),
-                _switch("mirror_local_media", "镜像写入本地 /媒体库（115 模式）", md=3),
-                _switch("use_mp_proxy", "复用 MP 系统代理", md=3),
+                _switch("enabled", "启用插件"),
+                _switch("mirror_local_media", "115 本地镜像", hint="同时写入本地 /媒体库"),
             ),
             _row(
-                _field("VCombobox", "target_115_root", "媒体库目录", md=6, items=dir_options, hint="整理后影片的根目录。可选择 /云下载 或手动输入；本地入库请填 MoviePilot 可访问的绝对路径。", persistentHint=True),
+                _switch("use_mp_proxy", "复用 MP 系统代理"),
                 _field("VTextField", "proxy", "自定义代理地址", md=6, placeholder="http://127.0.0.1:7890", hint="关闭「复用 MP 系统代理」时生效", persistentHint=True),
+            ),
+            _row(
+                _field("VCombobox", "target_115_root", "媒体库目录", md=12, items=dir_options, hint="可选择 /云下载 或手动输入。本地入库请填 MoviePilot 可访问的绝对路径。", persistentHint=True),
             ),
         ]
 
@@ -3572,11 +3738,9 @@ class JavOrganizer(_PluginBase):
                 _field("VTextField", "local_watch_interval", "本地扫描间隔(分钟)", md=4, type="number"),
                 _switch("local_watch_run_once", "保存后立即扫描一次本地目录", md=4),
             ),
-            *_section_header("整理后自动生成 ED2K", "整理成功后读取已配置 qB 待整理目录中的对应视频，按整理月份更新 Excel。"),
+            *_section_header("整理后自动生成 ED2K", "整理成功后读取 qB 待整理目录中的对应视频；月度 Excel 可在「查看数据」下载。"),
             _row(
                 _switch("qb_ed2k_enabled", "启用整理后 qB ED2K 收集", md=6),
-                _field("VTextField", "ed2k_month", "导出月份", md=6, placeholder="留空为本月",
-                       hint="例如 2026-12；输入 legacy 可导出旧版无月份记录。", persistentHint=True),
             ),
             _row(
                 _button("重试 ED2K 队列", """
@@ -3587,32 +3751,23 @@ class JavOrganizer(_PluginBase):
                         } catch (e) { model.ed2k_message = String(e.message || e); }
                     }
                 """, md=3),
-                _button("下载月度 ED2K Excel", """
-                    async () => {
-                        try {
-                            let month = String(model.ed2k_month || '').trim();
-                            if (!month) {
-                                const info = await window.MoviePilotAPI.get('plugin/JavOrganizer/ed2k_month');
-                                month = (info.data || info).month;
-                            }
-                            if (!/^(legacy|[0-9]{4}-(0[1-9]|1[0-2]))$/.test(month)) throw new Error('请输入 YYYY-MM 或 legacy');
-                            const res = await window.MoviePilotAPI.get('plugin/JavOrganizer/ed2k.xlsx?month=' + encodeURIComponent(month), {responseType: 'blob'});
-                            const blob = res instanceof Blob ? res : res.data;
-                            if (!(blob instanceof Blob) || !blob.type.includes('spreadsheetml')) throw new Error('Excel 下载失败');
-                            const url = URL.createObjectURL(blob);
-                            const link = document.createElement('a');
-                            link.href = url;
-                            link.download = 'javorganizer-ed2k-' + month + '.xlsx';
-                            document.body.appendChild(link);
-                            link.click();
-                            link.remove();
-                            setTimeout(() => URL.revokeObjectURL(url), 1000);
-                            model.ed2k_message = '已下载 ' + link.download;
-                        } catch (e) { model.ed2k_message = String(e.message || e); }
-                    }
-                """, md=3),
                 _field("VTextField", "ed2k_message", "操作结果", md=6, readonly=True),
             ),
+        ]
+
+        def _filter_list(key: str, label: str, hint: str) -> dict:
+            return _field("VCombobox", key, label, md=12, multiple=True, chips=True, closableChips=True,
+                          returnObject=False, persistentHint=True, hint=hint, placeholder="输入一项后按回车")
+
+        filter_tab_panel = [
+            *_section_header("文件筛选", "适用于 JavOrganizer 的目录扫描、补救和入库识别。被筛掉的文件会跳过。"),
+            _row(_field("VTextField", "file_min_size_mb", "文件大小过滤 (MB)", type="number", min=0,
+                        hint="跳过小于此大小的文件，0 表示不限制；.strm 不受大小限制。", persistentHint=True)),
+            _row(_filter_list("file_extensions", "文件类型白名单", "只处理名单中的扩展名，不区分大小写。")),
+            _row(_filter_list("file_name_blacklist", "文件名黑名单", "文件名含任意一项即跳过，不区分大小写。")),
+            _row(_filter_list("file_name_noise", "文件名垃圾信息过滤", "仅清理用于识别的文本。普通词按字面匹配，正则用 r: 开头。")),
+            _row(_filter_list("file_crack_keywords", "破解关键词", "匹配文件名和路径，不区分大小写。")),
+            _row(_filter_list("file_ltx_keywords", "LTX 破解关键词", "优先于普通破解；保留内置 LTX / JASNA 标记识别。")),
         ]
 
         naming_tab_panel = [
@@ -3847,10 +4002,12 @@ class JavOrganizer(_PluginBase):
                                 _switch("mteam_only_chinese", "仅限中字标签/标题", md=3),
                             ),
                             _row(
-                                _field("VTextField", "mteam_keyword", "搜索关键词", md=3, placeholder="LTX"),
-                                _field("VTextField", "mteam_min_seeders", "最少做种数", md=3, type="number"),
-                                _field("VTextField", "mteam_max_pages", "每次最多翻页", md=3, type="number"),
-                                _field("VTextField", "mteam_interval", "轮询间隔(分钟)", md=3, type="number"),
+                                _field("VTextField", "mteam_keyword", "搜索关键词", placeholder="LTX", stacked_label=True),
+                                _field("VTextField", "mteam_min_seeders", "最少做种数", type="number", stacked_label=True),
+                            ),
+                            _row(
+                                _field("VTextField", "mteam_max_pages", "每次最多翻页", type="number", stacked_label=True),
+                                _field("VTextField", "mteam_interval", "轮询间隔", type="number", suffix="分钟", stacked_label=True),
                             ),
                         ],
                     ),
@@ -3859,27 +4016,18 @@ class JavOrganizer(_PluginBase):
                         "mdi-harddisk",
                         [
                             _row(
-                                _field("VTextField", "mteam_max_active", "qB 最大同时下载数", md=3, type="number"),
-                                _field("VTextField", "mteam_batch_limit", "单轮最多推送部数", md=3, type="number"),
-                                _field("VTextField", "mteam_max_size_gb", "单部体积上限(GB)", md=3, type="number", hint="填 0 表示不限制体积", persistentHint=True),
-                                _field("VTextField", "mteam_min_free_gb", "qB 最低保留空间 (GiB)", md=3, type="number", min=0),
+                                _field("VTextField", "mteam_max_active", "qB 最大同时下载数", type="number", stacked_label=True),
+                                _field("VTextField", "mteam_batch_limit", "单轮最多推送部数", type="number", stacked_label=True),
                             ),
                             _row(
-                                _field("VTextField", "qb_space_message", "qB 当前剩余空间", md=8, readonly=True,
-                                       hint="读取 qB 默认保存盘的 WebUI 数值；投种时自动刷新。", persistentHint=True),
-                                _button("读取 qB 剩余空间", """
-                                    async () => {
-                                        try {
-                                            const res = await window.MoviePilotAPI.get('plugin/JavOrganizer/qb_space');
-                                            const rows = (res.data || res).downloaders || [];
-                                            model.qb_space_message = rows.length ? rows.map(row => row.name + '：' + (row.free_gib == null ? '读取失败' : row.free_gib + ' GiB')).join('；') : '没有可用的 qB 下载器';
-                                        } catch (e) { model.qb_space_message = String(e.message || e); }
-                                    }
-                                """),
+                                _field("VTextField", "mteam_max_size_gb", "单部体积上限", type="number", suffix="GB",
+                                       hint="填 0 表示不限制体积", persistentHint=True, stacked_label=True),
+                                _field("VTextField", "mteam_min_free_gb", "qB 最低保留空间", type="number", min=0, suffix="GiB",
+                                       hint="投种时检查 qB 默认保存盘", persistentHint=True, stacked_label=True),
                             ),
                             _row(
                                 _switch("qb_auto_delete_enabled", "整理完成后自动删种", md=6),
-                                _field("VTextField", "qb_auto_delete_delay", "延迟删种(分钟)", md=6, type="number"),
+                                _field("VTextField", "qb_auto_delete_delay", "延迟删种", type="number", suffix="分钟", stacked_label=True),
                             ),
                         ],
                     ),
@@ -3956,6 +4104,7 @@ class JavOrganizer(_PluginBase):
             "base_tab": base_tab_panel,
             "naming_tab": naming_tab_panel,
             "qb_tab": qb_tab_panel,
+            "filter_tab": filter_tab_panel,
             "cloud115_tab": cloud115_tab_panel,
             "scrape_ai_tab": scrape_ai_tab_panel,
             "artwork_sub_tab": artwork_sub_tab_panel,
@@ -4015,7 +4164,7 @@ class JavOrganizer(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VCard",
-                                        "props": {"variant": "outlined", "rounded": "lg", "class": "pa-5"},
+                                        "props": {"variant": "outlined", "rounded": "lg", "class": "pa-3 pa-sm-5"},
                                         "content": [
                                             {
                                                 "component": "VWindow",
@@ -4048,8 +4197,8 @@ class JavOrganizer(_PluginBase):
             "proxy": "",
             "qb_downloaders": [],
             "qb_ed2k_enabled": False,
-            "ed2k_month": "",
             "ed2k_message": "",
+            **{key: list(value) if isinstance(value, tuple) else value for key, value in FILE_FILTER_DEFAULTS.items()},
             "target_storage": "u115",
             "local_transfer_mode": "link",
             "local_watch_enabled": False,
@@ -4130,7 +4279,6 @@ class JavOrganizer(_PluginBase):
             "mteam_min_seeders": 2,
             "mteam_max_size_gb": 15,
             "mteam_min_free_gb": 100,
-            "qb_space_message": "",
             "mteam_interval": 5,
             "mteam_max_pages": 20,
             "qb_auto_delete_enabled": True,
@@ -4232,6 +4380,7 @@ class JavOrganizer(_PluginBase):
                     _stat_card("批量 AI 重译", bt_text, "mdi-translate", bt_color),
                 ],
             },
+            self._ed2k_page_card(),
             {
                 "component": "VRow",
                 "content": [

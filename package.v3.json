@@ -19,15 +19,16 @@
   },
   "JavOrganizer": {
     "name": "JavOrganizer",
-    "description": "115 与本地自动入库，按分类和演员整理目录，整理后自动生成 qB ED2K 月度 Excel，支持备用刮削与 AI 翻译。",
+    "description": "115 与本地自动入库，支持文件筛选、命名预览、备用刮削和在查看数据中下载 qB ED2K 月报。",
     "labels": "115,qB,整理,刮削,ED2K",
-    "version": "1.2.8",
+    "version": "1.2.9",
     "icon": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png",
     "author": "wei9527633 / Sunytshine",
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
     "level": 1,
     "system_version": ">=3.2.6,<4",
     "history": {
+      "v1.2.9": "新增文件筛选；ED2K 月报移到查看数据；移除手动查询 qB 空间入口，优化设置布局；同步分集识别、AI 译文校验与 115 整理改进。",
       "v1.2.8": "命名与分类改为实时预览，显示整理路径与配套文件名；补充安装与配置文档。",
       "v1.2.7": "移除覆盖媒体库目录的旧特征分流规则；文件名后缀统一使用命名模板，留空不追加。",
       "v1.2.6": "整理后自动生成 qB ED2K 月报；投种使用 qB WebUI 剩余空间并添加 R18 标签；补充 Sunytshine 作者署名。",

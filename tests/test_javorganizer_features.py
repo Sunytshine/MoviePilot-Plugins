@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import importlib
 import ast
+import hashlib
+import hmac
 import json
+import time
 import sys
 import types
 import unittest
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, urlsplit
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 from zipfile import ZipFile
@@ -37,6 +41,8 @@ ed2k = importlib.import_module("javorganizer.ed2k")
 qbspace = importlib.import_module("javorganizer.qbspace")
 parser = importlib.import_module("javorganizer.parser")
 mteam = importlib.import_module("javorganizer.mteam")
+file_filter = importlib.import_module("javorganizer.file_filter")
+cloud115 = importlib.import_module("javorganizer.cloud115")
 
 
 class Response:
@@ -68,6 +74,7 @@ class FeatureTests(unittest.TestCase):
             "CATEGORY_DEFAULTS": naming.CATEGORY_DEFAULTS,
             "MOSAIC_DEFAULTS": naming.MOSAIC_DEFAULTS,
             "DEFAULT_GEMINI_MODEL": translator.DEFAULT_GEMINI_MODEL,
+            "FILE_FILTER_DEFAULTS": file_filter.FILE_FILTER_DEFAULTS,
         }
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
         dummy = types.SimpleNamespace(_fetch_u115_dir_options=lambda: ["/云下载"], _fetch_qb_downloader_options=lambda: [])
@@ -96,6 +103,105 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(any(node.get("props", {}).get("model") == "theporndb_api_key" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "theporndb_fallback" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "fc2_official_fallback" for node in nodes))
+        self.assertEqual(defaults["file_min_size_mb"], 100)
+        self.assertTrue(any(node.get("props", {}).get("model") == "file_name_blacklist" for node in nodes))
+        self.assertFalse(any(node.get("text") == "下载月度 ED2K Excel" for node in nodes))
+        self.assertFalse(any(node.get("props", {}).get("model") == "qb_space_message" for node in nodes))
+        self.assertFalse(any(node.get("text") == "读取 qB 剩余空间" for node in nodes))
+        minimum = next(node for node in nodes if node.get("props", {}).get("model") == "mteam_min_free_gb")
+        label = next(node for node in nodes if node.get("text") == "qB 最低保留空间")
+        self.assertEqual(label["props"]["for"], minimum["props"]["id"])
+        self.assertEqual(minimum["props"]["suffix"], "GiB")
+
+    def test_file_filter_size_extensions_blacklist_and_recognition(self):
+        rules = file_filter.FileFilter({"file_extensions": [".MP4", "strm"], "file_name_blacklist": ["Sample"],
+                                        "file_name_noise": ["AD-999", r"r:\[推广\d+\]", "r:("],
+                                        "file_crack_keywords": ["modelx"], "file_ltx_keywords": ["modely"]})
+        size = 100 * file_filter.MIB
+        self.assertFalse(rules.accepts("ABC-123.MP4", size - 1))
+        self.assertTrue(rules.accepts("ABC-123.MP4", size))
+        self.assertTrue(rules.accepts("ABC-123.strm", 20))
+        self.assertFalse(rules.accepts("ABC-123.mkv", size))
+        self.assertFalse(rules.accepts("ABC-123-SAMPLE.mp4", size))
+        name = "AD-999[推广8]-ABC-123_2-1080p.mp4"
+        video = parser.parse_file(f"C:/MoDeLx/MODELY/{name}", file_filter=rules)
+        self.assertEqual((video.number, video.part_suffix, video.raw_name), ("ABC-123", "-CD2", name))
+        self.assertTrue(video.is_ltx)
+        self.assertTrue(parser.parse_file(f"/modelx/sub/{name}", file_filter=rules).is_cracked)
+        self.assertTrue(parser.parse_file("ABC-123-JASNA.mp4", file_filter=file_filter.FileFilter({"file_ltx_keywords": []})).is_ltx)
+        self.assertTrue(file_filter.FileFilter({"file_min_size_mb": 0}).accepts("ABC-123.mp4", 42))
+        self.assertFalse(file_filter.FileFilter({"file_extensions": []}).accepts("ABC-123.mp4", size))
+
+    def test_cloud_watch_filters_top_and_nested_files_without_mutating_storage(self):
+        def item(path, kind="file", size=101 * file_filter.MIB):
+            return types.SimpleNamespace(path=path, name=path.rsplit("/", 1)[-1], type=kind, size=size, fileid=None)
+
+        root, nested = item("/incoming", "dir"), item("/incoming/ABC-555", "dir")
+        entries = {root.path: [item("/incoming/ABC-123-sample.mp4"), item("/incoming/ABC-124.mp4", size=42), nested],
+                   nested.path: [item("/incoming/ABC-555/movie.mp4"), item("/incoming/ABC-555/other.mkv")]}
+        storage = Mock(get_item=lambda req: root, list_files=lambda d, **_: entries[d.path])
+        schema = types.SimpleNamespace(FileItem=lambda **kw: types.SimpleNamespace(**kw))
+        rules = file_filter.FileFilter({"file_extensions": ["mp4"], "file_name_blacklist": ["sample"]})
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"app.schemas": schema}), patch.object(cloud115.time, "sleep"):
+            watcher = cloud115.Cloud115Watcher(Path(tmp) / "cloud.db")
+            found = watcher.scan_watch_dirs(storage, [root.path], [], rules)
+        self.assertEqual([video.path for video, *_ in found], ["/incoming/ABC-555/movie.mp4"])
+        self.assertFalse(storage.delete.called)
+
+    def test_ed2k_data_page_download_binds_grant_to_one_month_and_expiry(self):
+        tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))
+        original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
+        names = {"_ed2k_page_signature", "api_ed2k_page_download", "_ed2k_page_card", "api_ed2k_export"}
+        original.bases = []
+        original.body = [node for node in original.body if getattr(node, "name", "") in names]
+        scope = {"hashlib": hashlib, "hmac": hmac, "time": time, "quote": quote, "Ed2kLibrary": ed2k.Ed2kLibrary,
+                 "Response": lambda content, **kwargs: types.SimpleNamespace(content=content, **kwargs)}
+        exec(compile(ast.Module(body=[original], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
+        plugin = scope["JavOrganizer"]()
+        plugin._ed2k_month = lambda: "2026-12"
+        plugin._ed2k_download_secret = b"fixture-secret"
+        with TemporaryDirectory() as tmp:
+            plugin._data_dir = Path(tmp)
+            plugin._ed2k = ed2k.Ed2kLibrary(plugin._data_dir / "ed2k.db")
+            plugin._ed2k.report_months = lambda: ["2026-12", "2026-11", "legacy"]
+            card = plugin._ed2k_page_card()
+            buttons = card["content"][2]["content"][1]["content"]
+            self.assertEqual([x["text"] for x in buttons], ["2026-11", "旧版记录（无月份）"])
+            link = urlsplit(buttons[0]["props"]["href"])
+            self.assertEqual(link.path, "/api/v1/plugin/JavOrganizer/ed2k_page_download.xlsx")
+            params = parse_qs(link.query)
+            month, expires, sig = params["month"][0], int(params["expires"][0]), params["signature"][0]
+            response = plugin.api_ed2k_page_download(month, expires, sig)
+            self.assertIn("javorganizer-ed2k-2026-11.xlsx", response.headers["Content-Disposition"])
+            self.assertTrue(response.content.startswith(b"PK"))
+            self.assertEqual(plugin.api_ed2k_page_download("2026-12", expires, sig).status_code, 403)
+            self.assertEqual(plugin.api_ed2k_page_download(month, expires, "あ" * 64).status_code, 403)
+            with patch.object(time, "time", return_value=expires + 1):
+                self.assertEqual(plugin.api_ed2k_page_download(month, expires, sig).status_code, 403)
+
+    def test_115_same_folder_rename_will_not_touch_existing_destination(self):
+        tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_relocate_115")
+        method.decorator_list = []
+        scope = {"FileItem": object, "Path": Path, "PurePosixPath": PurePosixPath, "logger": Mock()}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
+        source = types.SimpleNamespace(path="/video/ABC-123.mp4", fileid="12", size=500, type="file")
+        existing = types.SimpleNamespace(fileid="13", size=500, type="file")
+        operator = Mock()
+        operator.get_item_strict.side_effect = [source, existing]
+        move = scope["_relocate_115"]
+        self.assertFalse(move(operator, source, "/video", "ABC-123-中字.mp4"))
+        operator.rename.assert_not_called()
+        operator.get_item_strict.side_effect = [source, None, source]
+        self.assertTrue(move(operator, source, "/video", "ABC-123-中字.mp4"))
+        operator.rename.assert_called_once_with(source, "ABC-123-中字.mp4")
+        operator.move.assert_not_called()
+
+    def test_ai_refusal_text_is_not_a_translation(self):
+        self.assertTrue(translator.is_ai_refusal("抱歉，我无法翻译这段内容。"))
+        self.assertTrue(translator.is_ai_refusal("I'm sorry, but I cannot translate this request."))
+        self.assertFalse(translator.is_ai_refusal("A discussion of explicit sexual content in cinema."))
 
     def test_ngi_path_and_custom_classification(self):
         parsed = models.ParsedFile(raw_name="/input/ABC-123-C.mp4", number="ABC-123", has_chinese_sub=True)
