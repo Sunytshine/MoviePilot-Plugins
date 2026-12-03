@@ -158,10 +158,4 @@ class SubtitleResult:
     translated: bool = False
 
 
-@dataclass
-class RoutingRule:
-    """Feature-based 115 routing rule."""
-
-    condition: str
-    target_dir: str
 

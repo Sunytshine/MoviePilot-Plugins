@@ -66,6 +66,23 @@ def normalize_directory_template(template: Any) -> str:
     return value
 
 
+def migrate_naming_config(config: Dict[str, Any]) -> bool:
+    """Remove the old root override and fold the suffix switch into the naming template."""
+    migrated = "routing_rules" in config
+    config.pop("routing_rules", None)
+    if "preserve_suffix" in config:
+        enabled = bool(config.pop("preserve_suffix"))
+        if not enabled:
+            config["video_suffix_template"] = ""
+        elif config.get("video_suffix_template") == "":
+            # The old renderer treated an empty suffix field as the default.
+            config["video_suffix_template"] = DEFAULT_SUFFIX_TEMPLATE
+        migrated = True
+    previous_directory = config.get("directory_template")
+    config["directory_template"] = normalize_directory_template(previous_directory)
+    return migrated or bool(previous_directory and config["directory_template"] != previous_directory)
+
+
 def validate_naming_templates(config: Dict[str, Any]) -> None:
     _env.parse(normalize_directory_template(config.get("directory_template")))
     for key in ("video_template", "video_suffix_template", "resolution_template", "media_title_template"):
@@ -133,7 +150,7 @@ def naming_context(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict
     }
 
 
-def build_named_paths(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict[str, Any], root: str, preserve_suffix: bool = True) -> tuple[str, str]:
+def build_named_paths(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict[str, Any], root: str) -> tuple[str, str]:
     context = naming_context(parsed, meta, config)
     raw_dir = _render(normalize_directory_template(config.get("directory_template")), context, DEFAULT_DIRECTORY_TEMPLATE)
     try:
@@ -146,9 +163,9 @@ def build_named_paths(parsed: ParsedFile, meta: Optional[JavMetadata], config: D
         parts = [parsed.number]
     folder = f"{root.rstrip('/')}/{'/'.join(parts)}"
     stem = _safe_segment(_render(str(config.get("video_template", DEFAULT_VIDEO_TEMPLATE)), context, DEFAULT_VIDEO_TEMPLATE)) or parsed.number
-    if preserve_suffix:
-        suffix = _safe_segment(_render(str(config.get("video_suffix_template", DEFAULT_SUFFIX_TEMPLATE)), context, DEFAULT_SUFFIX_TEMPLATE))
-        stem += suffix
+    suffix_template = str(config.get("video_suffix_template", DEFAULT_SUFFIX_TEMPLATE) or "").strip()
+    if suffix_template:
+        stem += _safe_segment(_render(suffix_template, context, DEFAULT_SUFFIX_TEMPLATE))
     if parsed.part_suffix and not stem.endswith(parsed.part_suffix):
         stem += parsed.part_suffix
     return folder, f"{folder}/{_limit_bytes(stem, 240)}{parsed.ext}"

@@ -41,7 +41,7 @@ from .cloud115 import Cloud115Watcher
 from .ed2k import Ed2kLibrary, within
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
 from .mteam import MTeamClient, MTeamRateLimitError, MTeamStore, detect_mteam_features, is_torrent_free
-from .naming import CATEGORY_DEFAULTS, DEFAULT_DIRECTORY_TEMPLATE, DEFAULT_MEDIA_TITLE_TEMPLATE, DEFAULT_SUFFIX_TEMPLATE, DEFAULT_VIDEO_TEMPLATE, MOSAIC_DEFAULTS, media_title, normalize_directory_template
+from .naming import CATEGORY_DEFAULTS, DEFAULT_DIRECTORY_TEMPLATE, DEFAULT_MEDIA_TITLE_TEMPLATE, DEFAULT_SUFFIX_TEMPLATE, DEFAULT_VIDEO_TEMPLATE, MOSAIC_DEFAULTS, media_title, migrate_naming_config
 from .nfo import write_nfo
 from .parser import is_video_file, parse_file
 from .qbspace import GIB, reported_free_bytes
@@ -49,7 +49,6 @@ from .router import (
     DEFAULT_TARGET_ROOT,
     build_target_paths,
     normalize_library_root,
-    resolve_target_dir,
 )
 from .scrapers import ScraperEngine
 from .subtitles import SubtitleFinder
@@ -62,9 +61,9 @@ _U115_DIR_CACHE: Tuple[float, List[str]] = (0.0, [])
 
 class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
-    plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、特征分流、OneSTRM 与 Emby 联动。"
+    plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.6"
+    plugin_version = "1.2.7"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -114,13 +113,11 @@ class JavOrganizer(_PluginBase):
         self._mteam_store = MTeamStore(self._data_dir / "mteam.db")
 
         cfg = dict(config or {})
-        previous_template = cfg.get("directory_template")
-        directory_template = normalize_directory_template(previous_template)
-        cfg["directory_template"] = directory_template
+        naming_config_migrated = migrate_naming_config(cfg)
         self._config = cfg
         self._enabled = bool(cfg.get("enabled", False))
         self._ed2k = Ed2kLibrary(self._data_dir / "ed2k.db") if cfg.get("qb_ed2k_enabled") else None
-        if previous_template and directory_template != previous_template:
+        if naming_config_migrated:
             self.update_config(cfg)
 
         use_mp_proxy = bool(cfg.get("use_mp_proxy", True))
@@ -274,7 +271,7 @@ class JavOrganizer(_PluginBase):
                 "methods": ["GET", "POST"],
                 "auth": "bear",
                 "summary": "测试番号刮削与翻译",
-                "description": "输入番号测试多源刮削、翻译与分流路径",
+                "description": "输入番号测试多源刮削、翻译与整理路径",
             },
             {
                 "path": "/scan_115",
@@ -640,22 +637,6 @@ class JavOrganizer(_PluginBase):
         shutil.copy2(src, dst)
         return "copy"
 
-    def _routing_rules_text(self) -> str:
-        return str(self._config.get("routing_rules") or "")
-
-    def _naming_kwargs(self, config: Optional[dict] = None) -> Dict[str, Any]:
-        config = self._config if config is None else config
-        raw_thresh = config.get("multi_actor_threshold", 0)
-        try:
-            threshold = max(0, int(raw_thresh or 0))
-        except (TypeError, ValueError):
-            threshold = 0
-        return {
-            "unknown_actor": str(config.get("unknown_actor") or "未知演员"),
-            "multi_actor_threshold": threshold,
-            "multi_actor_label": str(config.get("multi_actor_label") or "多人合演"),
-        }
-
     def _cloud115_watch_dirs(self) -> List[str]:
         raw = str(self._config.get("cloud115_watch_dirs", "/云下载") or "/云下载")
         return ["/" + x.strip().strip("/") for x in raw.replace("\n", ",").split(",") if x.strip()]
@@ -785,37 +766,25 @@ class JavOrganizer(_PluginBase):
 
         meta = self._scraper.get_cached(parsed.number) if self._scraper else None
         dest_base = getattr(ed, "path", None)
-        preserve_suffix = bool(self._config.get("preserve_suffix", True))
-
-        naming_kw = self._naming_kwargs()
+        target_root = self._default_target_root()
         _, file_abs, rename_str = build_target_paths(
             parsed=parsed,
-            default_root=self._default_target_root(),
-            raw_rules=self._routing_rules_text(),
-            preserve_suffix=preserve_suffix,
+            default_root=target_root,
             meta=meta,
             library_root=str(dest_base) if dest_base else None,
             naming=self._config,
-            **naming_kw,
         )
 
         # If target_115_root differs from MP directory setting root, keep relative fallback for MP
         if rename_str == file_abs and dest_base:
-            base_dir_resolved = resolve_target_dir(
-                parsed,
-                default_root=self._default_target_root(),
-                raw_rules=self._routing_rules_text(),
-                meta=meta,
-                **naming_kw,
-            )
-            prefix = base_dir_resolved.rstrip("/") + "/"
+            prefix = target_root.rstrip("/") + "/"
             if file_abs.startswith(prefix):
                 rename_str = file_abs[len(prefix):]
 
         ed.updated = True
         ed.updated_str = rename_str
         ed.source = "JavOrganizer"
-        logger.info(f"[JavOrganizer] 整理重命名分流: {source_path} -> {rename_str}")
+        logger.info(f"[JavOrganizer] 整理重命名: {source_path} -> {rename_str}")
 
     @eventmanager.register(EventType.TransferComplete)
     def handle_transfer_complete(self, event: Event):
@@ -898,15 +867,11 @@ class JavOrganizer(_PluginBase):
                     res_out = {"success": False, "reason": "no_online_meta", "number": parsed.number}
                     return res_out
 
-                preserve_suffix = bool(self._config.get("preserve_suffix", True))
                 folder_abs, file_abs, _ = build_target_paths(
                     parsed=parsed,
                     default_root=self._default_target_root(),
-                    raw_rules=self._routing_rules_text(),
-                    preserve_suffix=preserve_suffix,
                     meta=meta,
                     naming=self._config,
-                    **self._naming_kwargs(),
                 )
                 target_storage = self._target_storage()
                 if target_storage == "local":
@@ -1144,11 +1109,8 @@ class JavOrganizer(_PluginBase):
             desired_folder, desired_file, _ = build_target_paths(
                 parsed=parsed,
                 default_root=self._default_target_root(),
-                raw_rules=self._routing_rules_text(),
                 meta=meta,
-                preserve_suffix=bool(self._config.get("preserve_suffix", True)),
                 naming=self._config,
-                **self._naming_kwargs(),
             )
             desired_name = PurePosixPath(desired_file).name
             if target_item.path != desired_file and entry_type in ("qB整理", "本地整理", "115转存"):
@@ -1177,7 +1139,7 @@ class JavOrganizer(_PluginBase):
                             path=desired_folder,
                             name=new_local_dir.name,
                         )
-                        logger.info(f"[JavOrganizer] 已跨目录分流到本地: {new_local_file}")
+                        logger.info(f"[JavOrganizer] 已按命名规则调整本地路径: {new_local_file}")
                         if old_local_dir.exists() and str(old_local_dir) != self._default_target_root():
                             try:
                                 if not any(old_local_dir.iterdir()):
@@ -1185,7 +1147,7 @@ class JavOrganizer(_PluginBase):
                             except Exception:
                                 pass
                     except Exception as le:
-                        logger.warn(f"[JavOrganizer] 本地跨目录分流失败 ({parsed.number}): {le}")
+                        logger.warn(f"[JavOrganizer] 调整本地路径失败 ({parsed.number}): {le}")
                 elif storagechain is not None:
                     with _U115_LOCK:
                         u115_oper = Cloud115Watcher.get_u115_oper(storagechain)
@@ -1658,7 +1620,6 @@ class JavOrganizer(_PluginBase):
                 _U115_LOCK.release()
             summary["scanned"] = len(candidates)
             mode = str(self._config.get("cloud115_mode", "move") or "move").lower()
-            preserve_suffix = bool(self._config.get("preserve_suffix", True))
             clean_empty = bool(self._config.get("cloud115_clean_empty", True))
 
             for video_item, sibling_subs, parent_dir_item in candidates:
@@ -1675,11 +1636,8 @@ class JavOrganizer(_PluginBase):
                 folder_abs, file_abs, _ = build_target_paths(
                     parsed=parsed,
                     default_root=self._default_target_root(),
-                    raw_rules=self._routing_rules_text(),
-                    preserve_suffix=preserve_suffix,
                     meta=meta,
                     naming=self._config,
-                    **self._naming_kwargs(),
                 )
                 dest_name = PurePosixPath(file_abs).name
                 dest_stem = PurePosixPath(file_abs).stem
@@ -2407,11 +2365,8 @@ class JavOrganizer(_PluginBase):
                 _, file, _ = build_target_paths(
                     parsed,
                     default_root=root,
-                    raw_rules=str(config.get("routing_rules") or ""),
-                    preserve_suffix=bool(config.get("preserve_suffix", True)),
                     meta=meta,
                     naming=config,
-                    **self._naming_kwargs(config),
                 )
                 stem = PurePosixPath(file).stem
                 poster = "poster.jpg" if config.get("artwork_name_mode") == "plain" else f"{stem}-poster.jpg"
@@ -2430,11 +2385,8 @@ class JavOrganizer(_PluginBase):
         folder_abs, file_abs, _ = build_target_paths(
             parsed=parsed,
             default_root=self._default_target_root(),
-            raw_rules=self._routing_rules_text(),
-            preserve_suffix=bool(self._config.get("preserve_suffix", True)),
             meta=meta,
             naming=self._config,
-            **self._naming_kwargs(),
         )
         return {
             "success": True,
@@ -3501,7 +3453,6 @@ class JavOrganizer(_PluginBase):
             *_section_header("基础设置", "管理插件主开关、输出命名后缀、默认目标入库目录及海外站点代理策略。"),
             _row(
                 _switch("enabled", "启用插件", md=3),
-                _switch("preserve_suffix", "保留特征后缀 (-LTX/-UC/-C)", md=3),
                 _switch("mirror_local_media", "镜像写入本地 /媒体库（115 模式）", md=3),
                 _switch("use_mp_proxy", "复用 MP 系统代理", md=3),
             ),
@@ -3512,7 +3463,7 @@ class JavOrganizer(_PluginBase):
         ]
 
         qb_tab_panel = [
-            *_section_header("qB 与本地入库", "支持「115 网盘」与「纯本地存储（无 115）」两种目标模式；配置本地监测目录与特征分流规则。"),
+            *_section_header("qB 与本地入库", "配置入库存储和待整理目录；整理后的路径由媒体库目录和命名模板决定。"),
             _row(
                 _field(
                     "VSelect",
@@ -3614,17 +3565,6 @@ class JavOrganizer(_PluginBase):
                 """, md=3),
                 _field("VTextField", "ed2k_message", "操作结果", md=6, readonly=True),
             ),
-            _row(
-                _field(
-                    "VTextarea",
-                    "routing_rules",
-                    "特征自动分流规则（115 与本地通用）",
-                    md=12,
-                    rows=5,
-                    hint="每行一条：条件 => 目标目录，支持 leak / uncensored / cracked / chinese / fc2 / amateur / 4k 及 {brand}/{actor}/{studio}/{year}",
-                    persistentHint=True,
-                ),
-            ),
         ]
 
         naming_tab_panel = [
@@ -3632,7 +3572,11 @@ class JavOrganizer(_PluginBase):
             {"component": "div", "props": {"class": "text-body-2 mb-4"}, "text": "可用变量：number、category、title、first_actor、actor、studio、director、year、subtitle、mosaic、resolution、resolution_text、source_filename、series。"},
             _row(_field("VTextarea", "directory_template", "目录命名规则", md=12, rows=2, autoGrow=True, hint="相对媒体库目录。默认 FC2 和素人按分类/番号存放，其他分类增加演员层。", persistentHint=True)),
             _row(_field("VTextField", "directory_max_bytes", "目录最大长度（每级 UTF-8 字节）", md=6, type="number", hint="0 使用文件系统上限 255 字节", persistentHint=True), _field("VSelect", "artwork_name_mode", "图片命名规则", md=6, items=[{"title": "添加视频文件名前缀（ABC-123-poster.jpg）", "value": "video_stem"}, {"title": "标准文件名（poster.jpg）", "value": "plain"}])),
-            _row(_field("VTextField", "video_template", "视频命名规则", md=6), _field("VTextField", "video_suffix_template", "视频命名后缀", md=6)),
+            _row(
+                _field("VTextField", "video_template", "视频命名规则", md=6),
+                _field("VTextField", "video_suffix_template", "视频命名后缀", md=6,
+                       hint="字幕、马赛克和分辨率后缀在这里配置；留空则不追加。", persistentHint=True),
+            ),
             _row(_field("VTextField", "media_title_template", "Emby/Plex 标题", md=12, hint="用于生成 NFO 标题", persistentHint=True)),
             _row(
                 _field("VTextField", "unknown_actor", "演员未知时显示", md=4),
@@ -3642,7 +3586,7 @@ class JavOrganizer(_PluginBase):
             _row(_button("预览命名", """
                 async () => {
                     const fields = ['target_115_root', 'directory_template', 'directory_max_bytes', 'artwork_name_mode',
-                        'video_template', 'video_suffix_template', 'media_title_template', 'routing_rules', 'preserve_suffix',
+                        'video_template', 'video_suffix_template', 'media_title_template',
                         'unknown_actor', 'multi_actor_threshold', 'multi_actor_label', 'subtitle_yes', 'subtitle_no',
                         'resolution_types', 'resolution_template', 'resolution_unknown'];
                     const config = {};
@@ -4044,7 +3988,6 @@ class JavOrganizer(_PluginBase):
             "_exp_mteam": [0, 1],
             "_exp_tools": [0, 1],
             "enabled": False,
-            "preserve_suffix": True,
             "mirror_local_media": True,
             "use_mp_proxy": True,
             "proxy": "",
@@ -4059,7 +4002,6 @@ class JavOrganizer(_PluginBase):
             "local_watch_run_once": False,
             "watch_local_dirs": "/pt/小姐姐/",
             "target_115_root": DEFAULT_TARGET_ROOT,
-            "routing_rules": "",
             "directory_template": DEFAULT_DIRECTORY_TEMPLATE,
             "directory_max_bytes": 0,
             "artwork_name_mode": "video_stem",

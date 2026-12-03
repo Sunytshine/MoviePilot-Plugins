@@ -58,7 +58,7 @@ class FeatureTests(unittest.TestCase):
         scope = {
             "Any": Any, "Dict": Dict, "List": List, "Optional": Optional, "Tuple": Tuple,
             "WATERMARK_STYLES": [], "WATERMARK_FONTS": [], "list_custom_font_files": lambda: [],
-            "DEFAULT_TARGET_ROOT": "/云下载", "DEFAULT_ROUTING_RULES": "",
+            "DEFAULT_TARGET_ROOT": "/云下载",
             "DEFAULT_DIRECTORY_TEMPLATE": naming.DEFAULT_DIRECTORY_TEMPLATE,
             "DEFAULT_VIDEO_TEMPLATE": naming.DEFAULT_VIDEO_TEMPLATE,
             "DEFAULT_SUFFIX_TEMPLATE": naming.DEFAULT_SUFFIX_TEMPLATE,
@@ -85,6 +85,9 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(target["component"], "VCombobox")
         self.assertEqual(target["props"]["label"], "媒体库目录")
         self.assertFalse(defaults["qb_ed2k_enabled"])
+        self.assertNotIn("routing_rules", defaults)
+        self.assertNotIn("preserve_suffix", defaults)
+        self.assertFalse(any(node.get("props", {}).get("model") in {"routing_rules", "preserve_suffix"} for node in nodes))
         self.assertEqual(defaults["target_115_root"], "/云下载")
         self.assertTrue(any(node.get("text") == "读取当前 AI 模型列表" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "directory_template" for node in nodes))
@@ -129,6 +132,36 @@ class FeatureTests(unittest.TestCase):
                     parsed, default_root=r"E:\Media Library", meta=meta, naming={"directory_template": pasted}
                 )
                 self.assertEqual(folder, "E:/Media Library/" + expected)
+
+    def test_old_routing_and_suffix_settings_cannot_override_the_naming_templates(self):
+        config = {
+            "routing_rules": "uncensored => /整理/R18已整理/岛国AV/无码",
+            "preserve_suffix": True,
+            "video_suffix_template": "{{ subtitle }}",
+        }
+        self.assertTrue(naming.migrate_naming_config(config))
+        self.assertNotIn("routing_rules", config)
+        self.assertNotIn("preserve_suffix", config)
+        parsed = models.ParsedFile(
+            raw_name="FC2-PPV-1234567-CD1.mp4", number="FC2-PPV-1234567",
+            category="fc2", is_uncensored=True, has_chinese_sub=True, part_suffix="-CD1",
+        )
+        media_root = "/媒体库"
+        folder, file, relative = router.build_target_paths(parsed, default_root=media_root, library_root=media_root, naming=config)
+        self.assertEqual(folder, "/媒体库/FC2/FC2-PPV-1234567")
+        self.assertEqual(relative, "FC2/FC2-PPV-1234567/FC2-PPV-1234567-中字-CD1.mp4")
+        self.assertEqual(file, media_root + "/" + relative)
+
+        config["preserve_suffix"] = False
+        naming.migrate_naming_config(config)
+        _, file, _ = router.build_target_paths(parsed, default_root=media_root, naming=config)
+        self.assertTrue(file.endswith("/FC2-PPV-1234567-CD1.mp4"))
+        self.assertEqual(config["video_suffix_template"], "")
+        self.assertFalse(naming.migrate_naming_config(config))
+
+        config["preserve_suffix"] = True
+        naming.migrate_naming_config(config)
+        self.assertEqual(config["video_suffix_template"], naming.DEFAULT_SUFFIX_TEMPLATE)
 
     def test_ed2k_bytes_and_exact_part_boundary(self):
         from Crypto.Hash import MD4
