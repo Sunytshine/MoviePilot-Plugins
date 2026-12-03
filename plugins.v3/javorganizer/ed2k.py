@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
+import time
+import tempfile
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
@@ -20,6 +24,9 @@ PART_SIZE = 9_728_000
 SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+MONTH_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+RETRY_PERIOD = 3600
+JOB_LIFETIME = 7 * 86400
 
 
 def ed2k_link(path: Path, filename: str, expected_size: int) -> tuple[str, str]:
@@ -97,17 +104,43 @@ class Ed2kLibrary:
                     link TEXT NOT NULL,
                     UNIQUE(number, size, digest)
                 );
-                CREATE TABLE IF NOT EXISTS collected_torrents (
+                CREATE TABLE IF NOT EXISTS monthly_links (
+                    id INTEGER PRIMARY KEY,
+                    month TEXT NOT NULL,
+                    number TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    digest TEXT NOT NULL,
+                    link TEXT NOT NULL,
+                    UNIQUE(month, number, size, digest)
+                );
+                CREATE TABLE IF NOT EXISTS organized_jobs (
+                    id INTEGER PRIMARY KEY,
+                    month TEXT NOT NULL,
+                    number TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    moved_to TEXT NOT NULL,
                     downloader TEXT NOT NULL,
                     torrent_hash TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    PRIMARY KEY(downloader, torrent_hash, scope)
+                    queued_at REAL NOT NULL,
+                    retry_at REAL NOT NULL DEFAULT 0,
+                    verified TEXT NOT NULL DEFAULT '',
+                    seen INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(month, number, source, moved_to, downloader, torrent_hash)
                 );
+                CREATE INDEX IF NOT EXISTS organized_jobs_due ON organized_jobs(retry_at);
                 CREATE TABLE IF NOT EXISTS collected_files (
                     downloader TEXT NOT NULL,
                     torrent_hash TEXT NOT NULL,
                     filename TEXT NOT NULL,
                     PRIMARY KEY(downloader, torrent_hash, filename)
+                );
+                CREATE TABLE IF NOT EXISTS organized_qb_files (
+                    downloader TEXT NOT NULL,
+                    torrent_hash TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    PRIMARY KEY(downloader, torrent_hash, filename, source, size)
                 );
             """)
 
@@ -116,110 +149,230 @@ class Ed2kLibrary:
         with closing(sqlite3.connect(self.path)) as conn, conn:
             yield conn
 
-    def record(self, number: str, file: Path, filename: str, size: int, receipt: tuple = ()) -> bool:
+    def enqueue(self, month: str, number: str, source: str = "", moved_to: str = "",
+                downloader: str = "", torrent_hash: str = "", verified: tuple | None = None) -> None:
+        self.report_name(month)
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT OR IGNORE INTO organized_jobs(month, number, source, moved_to, downloader, torrent_hash, queued_at, verified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (month, number.upper(), source, moved_to, downloader, torrent_hash, time.time(),
+                  json.dumps(verified) if verified else ""))
+
+    def _record(self, month: str, number: str, file: Path, filename: str, size: int, receipt: tuple) -> bool:
         digest, link = ed2k_link(file, filename, size)
         with self._connect() as conn:
             inserted = conn.execute(
-                "INSERT OR IGNORE INTO links(number, size, digest, link) VALUES (?, ?, ?, ?)",
-                (number, size, digest, link),
+                "INSERT OR IGNORE INTO monthly_links(month, number, size, digest, link) VALUES (?, ?, ?, ?, ?)",
+                (month, number, size, digest, link),
             )
-            if receipt:
-                conn.execute("INSERT OR IGNORE INTO collected_files VALUES (?, ?, ?)", receipt)
+            conn.execute("INSERT OR IGNORE INTO organized_qb_files VALUES (?, ?, ?, ?, ?)", receipt)
             return inserted.rowcount == 1
 
-    def record_native_move(self, downloader, qb, torrent_hash, number, source, target, size) -> None:
-        """Use MoviePilot's original source name after a native move removed the qB file."""
-        source = source.resolve()
-        entries = qb.get_files(torrent_hash) or []
-        matching = []
-        for entry in entries:
-            filename = str(qb_value(entry, "name", "") or "").replace("\\", "/")
-            relative = PurePosixPath(filename)
-            if (relative.name == source.name and relative.parts and not relative.is_absolute()
-                    and ".." not in relative.parts and Path(*relative.parts).parts == source.parts[-len(relative.parts):]
-                    and float(qb_value(entry, "progress", 0) or 0) >= 1):
-                matching.append((filename, int(qb_value(entry, "size"))))
-        if len(matching) == 1:
-            filename, expected = matching[0]
-            self.record(number, target, source.name, expected, (downloader, torrent_hash, filename))
-        elif not entries and size:
-            # A native transfer event already identifies the qB task, even if qB no longer lists it.
-            self.record(number, target, source.name, int(size))
-
-    def collect(
-        self, downloader: str, qb, torrent, watch_roots: tuple[Path, ...], only_file: Path | None = None
-    ) -> tuple[int, list[str]]:
-        """Collect completed videos from qB's own manifest. Missing files remain eligible for retry."""
+    @staticmethod
+    def _torrent_paths(torrent):
         torrent_hash = qb_value(torrent, "hash")
         save_text = str(qb_value(torrent, "save_path", "") or "")
         content_text = str(qb_value(torrent, "content_path", "") or "")
-        if not torrent_hash or not save_text or float(qb_value(torrent, "progress", 0) or 0) < 1:
-            return 0, []
-        save_dir = Path(save_text).resolve()
-        content = Path(content_text).resolve() if content_text else None
-        watch_roots = tuple(root.resolve() for root in watch_roots)
-        if not any(within(content or save_dir, root) or within(save_dir, root) or within(root, save_dir) for root in watch_roots):
-            return 0, []
+        if not torrent_hash or not save_text:
+            return None
+        return str(torrent_hash), Path(save_text).resolve(), Path(content_text).resolve() if content_text else None
 
-        identity = (downloader, torrent_hash)
-        scope = json.dumps([str(save_dir), str(content), sorted(map(str, watch_roots))])
+    @staticmethod
+    def _videos(entries, save_dir, content, watch_roots):
+        for entry in entries:
+            mapped = mapped_file(entry, save_dir, content, len(entries) == 1)
+            if mapped and is_video_file(PurePosixPath(mapped[0])) and any(within(mapped[1], root) for root in watch_roots):
+                yield entry, *mapped
+
+    def verify_before_move(self, services, source: Path, roots: tuple[Path, ...]):
+        """Remember qB's completed file entry before moving it. The file is hashed after organizing."""
+        source = source.resolve()
+        if not any(within(source, root) for root in roots):
+            return None
+        for downloader, qb in services:
+            for torrent in qb.get_completed_torrents() or []:
+                paths = self._torrent_paths(torrent)
+                if not paths or float(qb_value(torrent, "progress", 0) or 0) < 1:
+                    continue
+                torrent_hash, save_dir, content = paths
+                if not within(source, content or save_dir):
+                    continue
+                entries = list(qb.get_files(torrent_hash) or [])
+                for entry, filename, file in self._videos(entries, save_dir, content, roots):
+                    if file == source and float(qb_value(entry, "progress", 0) or 0) >= 1:
+                        return downloader, torrent_hash, filename, str(source), int(qb_value(entry, "size"))
+        return None
+
+    def collect_organized(self, services, watch_roots: tuple[Path, ...], *, force: bool = False):
+        """Match qB files to queued, successful organize events and retain unreadable jobs for retry."""
+        now = time.time()
+        roots = tuple(root.resolve() for root in watch_roots)
+        errors = []
+        added = 0
         with self._lock:
             with self._connect() as conn:
-                if conn.execute(
-                    "SELECT 1 FROM collected_torrents WHERE downloader=? AND torrent_hash=? AND scope=?", (*identity, scope)
-                ).fetchone():
-                    return 0, []
-                recorded = {
-                    row[0] for row in conn.execute(
-                        "SELECT filename FROM collected_files WHERE downloader=? AND torrent_hash=?", identity
-                    )
-                }
-            entries = list(qb.get_files(torrent_hash) or [])
-            if not entries:
-                if only_file and only_file != content:
-                    return 0, []
-                return 0, [f"无法读取 qB 文件清单 ({downloader}, {torrent_hash[:12]})"]
-
-            errors = []
-            count = 0
-            eligible = False
-            all_complete = True
-            for entry in entries:
-                mapped = mapped_file(entry, save_dir, content, len(entries) == 1)
-                if not mapped:
+                conn.execute("DELETE FROM organized_jobs WHERE queued_at < ? AND seen = 0 AND verified = ''", (now - JOB_LIFETIME,))
+                conn.row_factory = sqlite3.Row
+                jobs = list(conn.execute("SELECT * FROM organized_jobs WHERE retry_at <= ?", (now if not force else float("inf"),)))
+            if not jobs:
+                return 0, errors
+            local_jobs = {}
+            cloud_jobs = {}
+            matched = set()
+            failed = set()
+            reports = set()
+            for job in jobs:
+                if job["verified"] and job["moved_to"]:
+                    receipt = tuple(json.loads(job["verified"]))
+                    try:
+                        name = PurePosixPath(receipt[2]).name
+                        added += int(self._record(job["month"], job["number"], Path(job["moved_to"]), name, receipt[-1], receipt))
+                        matched.add(job["id"])
+                        reports.add(job["month"])
+                    except (ImportError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                        errors.append(f"{job['number']}: {exc}")
+                        failed.add(job["id"])
                     continue
-                filename, file = mapped
-                relative = PurePosixPath(filename)
-                if not is_video_file(relative):
-                    continue
-                if only_file and file != only_file:
-                    continue
-                if not any(within(file, root) for root in watch_roots):
-                    continue
-                parsed = parse_file(relative.name, extra_context=str(qb_value(torrent, "name", "") or ""))
-                if not parsed:
-                    continue
-                eligible = True
-                if filename in recorded:
-                    continue
-                if float(qb_value(entry, "progress", 0) or 0) < 1:
-                    all_complete = False
-                    if only_file:
-                        errors.append(f"{relative.name}: qB 文件尚未下载完成")
-                    continue
+                if job["source"]:
+                    local_jobs.setdefault(Path(job["source"]), []).append(job)
+                else:
+                    cloud_jobs.setdefault(job["number"], []).append(job)
+            for downloader, qb in services:
+                if not roots or not (cloud_jobs or local_jobs):
+                    break
                 try:
-                    size = int(qb_value(entry, "size"))
-                    count += int(self.record(parsed.number, file, relative.name, size, (*identity, filename)))
-                except (ImportError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
-                    errors.append(f"{relative.name}: {exc}")
+                    torrents = qb.get_completed_torrents()
+                    if torrents is None:
+                        raise OSError("无法读取已完成种子")
+                except Exception as exc:
+                    errors.append(f"qB [{downloader}]: {exc}")
+                    continue
+                torrents = list(torrents)
+                completed = {str(qb_value(torrent, "hash")) for torrent in torrents}
+                # qB's completed filter can hide missing-file tasks after a native move.
+                moved_jobs = [job for source_jobs in local_jobs.values() for job in source_jobs
+                              if job["moved_to"] and (not job["downloader"] or job["downloader"] == downloader)]
+                if moved_jobs:
+                    wanted = list({job["torrent_hash"] for job in moved_jobs if job["torrent_hash"]} - completed)
+                    if wanted or any(not job["torrent_hash"] for job in moved_jobs):
+                        try:
+                            extra, _ = qb.get_torrents(ids=None if any(not job["torrent_hash"] for job in moved_jobs) else wanted)
+                            torrents.extend(torrent for torrent in extra or [] if str(qb_value(torrent, "hash")) not in completed)
+                        except Exception as exc:
+                            errors.append(f"qB [{downloader}] 本地移动查询: {exc}")
+                for torrent in torrents:
+                    try:
+                        paths = self._torrent_paths(torrent)
+                        if not paths or float(qb_value(torrent, "progress", 0) or 0) < 1:
+                            continue
+                        torrent_hash, save_dir, content = paths
+                        moved_only = torrent_hash not in completed
+                        if moved_only and int(qb_value(torrent, "amount_left", -1)) != 0:
+                            continue
+                        if not any(within(content or save_dir, root) or within(root, content or save_dir) for root in roots):
+                            continue
+                        scope = content or save_dir
+                        scope_jobs = [
+                            job for source, source_jobs in local_jobs.items() if within(source, scope)
+                            for job in source_jobs
+                            if (not job["downloader"] or job["downloader"] == downloader)
+                            and (not job["torrent_hash"] or job["torrent_hash"] == torrent_hash)
+                            and (not moved_only or job["moved_to"])
+                        ]
+                        known = parse_file(content.name) if content and is_video_file(content) else None
+                        cloud_possible = not moved_only and cloud_jobs and (not known or known.number.upper() in cloud_jobs)
+                        if not scope_jobs and not cloud_possible:
+                            continue
+                        entries = list(qb.get_files(torrent_hash) or [])
+                        if not entries and scope_jobs:
+                            failed.update(job["id"] for job in scope_jobs)
+                            raise OSError(f"无法读取文件清单 ({torrent_hash[:12]})")
+                        for entry, filename, source in self._videos(entries, save_dir, content, roots):
+                            if float(qb_value(entry, "progress", 0) or 0) < 1:
+                                continue
+                            display_name = PurePosixPath(filename).name
+                            parsed = parse_file(display_name, extra_context=str(qb_value(torrent, "name", "") or ""))
+                            candidates = [job for job in local_jobs.get(source, ()) if job in scope_jobs]
+                            same_number = cloud_jobs.get(parsed.number.upper(), []) if parsed and cloud_possible else []
+                            for job in [*candidates, *same_number]:
+                                try:
+                                    size = int(qb_value(entry, "size"))
+                                    file = source
+                                    if not source.is_file() and job["moved_to"]:
+                                        file = Path(job["moved_to"])
+                                    receipt = (downloader, torrent_hash, filename, str(source), size)
+                                    added += int(self._record(job["month"], job["number"], file, display_name, size, receipt))
+                                    matched.add(job["id"])
+                                    reports.add(job["month"])
+                                except (ImportError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                                    errors.append(f"{display_name}: {exc}")
+                                    failed.add(job["id"])
+                    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+                        errors.append(f"qB [{downloader}]: {exc}")
+            # Write the monthly files before retiring jobs, so transient I/O failures retry.
+            for month in reports:
+                try:
+                    self.save_report(month)
+                except OSError as exc:
+                    errors.append(f"{month} Excel: {exc}")
+                    failed.update(job["id"] for job in jobs if job["month"] == month)
+            with self._connect() as conn:
+                conn.executemany("DELETE FROM organized_jobs WHERE id = ?", [(i,) for i in matched - failed])
+                conn.executemany("UPDATE organized_jobs SET seen = 1 WHERE id = ?", [(i,) for i in failed])
+                conn.executemany("UPDATE organized_jobs SET retry_at = ? WHERE id = ?", [
+                    (now + (RETRY_PERIOD if not job["source"] and job["id"] not in failed else 120), job["id"])
+                    for job in jobs if job["id"] not in matched - failed
+                ])
+        return added, errors
 
-            if eligible and all_complete and not errors and not only_file:
-                with self._connect() as conn:
-                    conn.execute("INSERT OR IGNORE INTO collected_torrents VALUES (?, ?, ?)", (*identity, scope))
-            return count, errors
+    def can_clean(self, downloader, qb, torrent, source: Path, watch_roots: tuple[Path, ...]) -> bool:
+        paths = self._torrent_paths(torrent)
+        if not paths:
+            return False
+        torrent_hash, save_dir, content = paths
+        entries = list(qb.get_files(torrent_hash) or [])
+        found_source = False
+        with self._connect() as conn:
+            for entry, filename, file in self._videos(entries, save_dir, content, watch_roots):
+                if file != source and not parse_file(PurePosixPath(filename).name, extra_context=str(qb_value(torrent, "name", "") or "")):
+                    continue
+                found_source |= file == source
+                saved = conn.execute("""
+                    SELECT 1 FROM organized_qb_files
+                    WHERE downloader = ? AND torrent_hash = ? AND filename = ? AND source = ? AND size = ?
+                """, (downloader, torrent_hash, filename, str(file), int(qb_value(entry, "size")))).fetchone()
+                legacy = conn.execute("""
+                    SELECT 1 FROM collected_files WHERE downloader = ? AND torrent_hash = ? AND filename = ?
+                """, (downloader, torrent_hash, filename)).fetchone()
+                if not (saved or legacy):
+                    return False
+        return found_source
 
-    def export_xlsx(self) -> bytes:
+    @staticmethod
+    def report_name(month: str) -> str:
+        if month != "legacy" and not MONTH_RE.fullmatch(month):
+            raise ValueError("请选择有效的月份（YYYY-MM）")
+        return f"javorganizer-ed2k-{month}.xlsx"
+
+    def save_report(self, month: str) -> None:
+        folder = self.path.parent / "ed2k"
+        folder.mkdir(parents=True, exist_ok=True)
+        report = folder / self.report_name(month)
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as staged:
+            temp_path = Path(staged.name)
+            try:
+                staged.write(self.export_xlsx(month))
+                staged.close()
+                temp_path.replace(report)
+            finally:
+                staged.close()
+                temp_path.unlink(missing_ok=True)
+
+    def export_xlsx(self, month: str | None = None) -> bytes:
         """Write a two-column XLSX without adding an Excel dependency to MoviePilot."""
+        month = month or datetime.now().strftime("%Y-%m")
+        self.report_name(month)
         output = BytesIO()
         parts = {
             "[Content_Types].xml":
@@ -253,7 +406,10 @@ class Ed2kLibrary:
                     '<col min="2" max="2" width="105" customWidth="1"/>'
                     '</cols><sheetData>'
                 ).encode())
-                rows = conn.execute("SELECT number, link FROM links ORDER BY id")
+                rows = (
+                    conn.execute("SELECT number, link FROM links ORDER BY id") if month == "legacy"
+                    else conn.execute("SELECT number, link FROM monthly_links WHERE month = ? ORDER BY id", (month,))
+                )
                 sheet.write(self._xlsx_row(1, "番号", "ED2K"))
                 row_number = 1
                 for row_number, (number, link) in enumerate(rows, 2):

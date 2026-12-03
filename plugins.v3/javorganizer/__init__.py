@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from apscheduler.triggers.interval import IntervalTrigger
@@ -37,12 +38,13 @@ from .artwork import (
     render_style_preview_bytes,
 )
 from .cloud115 import Cloud115Watcher
-from .ed2k import Ed2kLibrary, qb_value, within
+from .ed2k import Ed2kLibrary, within
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
 from .mteam import MTeamClient, MTeamRateLimitError, MTeamStore, detect_mteam_features, is_torrent_free
 from .naming import CATEGORY_DEFAULTS, DEFAULT_DIRECTORY_TEMPLATE, DEFAULT_MEDIA_TITLE_TEMPLATE, DEFAULT_SUFFIX_TEMPLATE, DEFAULT_VIDEO_TEMPLATE, MOSAIC_DEFAULTS, media_title, normalize_directory_template
 from .nfo import write_nfo
 from .parser import is_video_file, parse_file
+from .qbspace import GIB, reported_free_bytes
 from .router import (
     DEFAULT_TARGET_ROOT,
     build_target_paths,
@@ -62,8 +64,8 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、特征分流、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.5"
-    plugin_author = "wei9527633"
+    plugin_version = "1.2.6"
+    plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
     plugin_order = 15
@@ -229,6 +231,20 @@ class JavOrganizer(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "预览命名规则",
+            },
+            {
+                "path": "/qb_space",
+                "endpoint": self.api_qb_space,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 qB WebUI 剩余空间",
+            },
+            {
+                "path": "/ed2k_month",
+                "endpoint": self.api_ed2k_month,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 ED2K 默认导出月份",
             },
             {
                 "path": "/ed2k.xlsx",
@@ -440,7 +456,7 @@ class JavOrganizer(_PluginBase):
         if self._ed2k:
             services.append({
                 "id": "JavOrganizerQbEd2k",
-                "name": "收集 qB 已完成视频的 ED2K",
+                "name": "重试整理后的 qB ED2K 收集",
                 "trigger": IntervalTrigger(minutes=2),
                 "func": self.run_qb_ed2k,
                 "kwargs": {},
@@ -895,10 +911,14 @@ class JavOrganizer(_PluginBase):
                 target_storage = self._target_storage()
                 if target_storage == "local":
                     dest_path_obj = Path(file_abs)
+                    verified_qb_file = None
                     if self._ed2k and self._local_transfer_mode() == "move":
-                        pending = self.run_qb_ed2k(only_file=local_file)
-                        if pending.get("errors"):
-                            return {"success": False, "reason": "ed2k_pending", "number": parsed.number}
+                        try:
+                            verified_qb_file = self._ed2k.verify_before_move(
+                                self._get_qb_services(allow_fallback_all=True), local_file, self._ed2k_watch_roots()
+                            )
+                        except Exception as exc:
+                            logger.warning(f"[JavOrganizer] 移动前读取 qB 文件清单失败 ({parsed.number}): {exc}")
                     actual_mode = self._transfer_local_file(
                         local_file, dest_path_obj, mode=self._local_transfer_mode()
                     )
@@ -921,7 +941,10 @@ class JavOrganizer(_PluginBase):
                     logger.info(
                         f"[JavOrganizer] 本地整理接管影片 ({actual_mode}): {local_file.name} -> {file_abs}"
                     )
-                    self._safe_post_process("本地整理", parsed, local_file, target_item, dest_dir)
+                    self._safe_post_process(
+                        "本地整理", parsed, local_file, target_item, dest_dir, moved_source=actual_mode == "move",
+                        verified_qb_file=verified_qb_file if actual_mode == "move" else None,
+                    )
                     self._reconcile_mp_transfer_history(
                         local_file, parsed, meta, target_item, dest_dir, transfer_mode=actual_mode
                     )
@@ -1048,8 +1071,9 @@ class JavOrganizer(_PluginBase):
         target_item: FileItem,
         target_diritem: Optional[FileItem],
         raw_event_data: Optional[Dict[str, Any]] = None,
+        moved_source: bool = False,
+        verified_qb_file: Optional[tuple] = None,
     ) -> None:
-        self._collect_ed2k_after_native_move(parsed, source_video, target_item, raw_event_data)
         with _POST_LOCK:
             try:
                 self._post_process_item(
@@ -1059,6 +1083,8 @@ class JavOrganizer(_PluginBase):
                     target_item=target_item,
                     target_diritem=target_diritem,
                     raw_event_data=raw_event_data,
+                    moved_source=moved_source,
+                    verified_qb_file=verified_qb_file,
                 )
             except Exception as e:
                 logger.error(f"[JavOrganizer] 后处理异常 ({parsed.number}): {e}", exc_info=True)
@@ -1083,6 +1109,8 @@ class JavOrganizer(_PluginBase):
         target_diritem: Optional[FileItem],
         raw_event_data: Optional[Dict[str, Any]] = None,
         cloud_sibling_subs: Optional[List[FileItem]] = None,
+        moved_source: bool = False,
+        verified_qb_file: Optional[tuple] = None,
     ) -> None:
         is_local = target_item.storage == "local"
         storagechain = None if is_local else StorageChain()
@@ -1281,6 +1309,10 @@ class JavOrganizer(_PluginBase):
             message=f"源:{','.join(meta.sources_used or [meta.source])}",
         )
         logger.info(f"[JavOrganizer] 完成整理 [{entry_type}]: {parsed.number} -> {target_folder}/{stem}{parsed.ext}")
+        if entry_type == "115转存" or (source_video and entry_type in ("qB整理", "本地整理")):
+            self._queue_organized_ed2k(
+                parsed.number, source_video, target_item, raw_event_data, moved_source, verified_qb_file
+            )
 
         if self._mteam_store:
             try:
@@ -1888,72 +1920,48 @@ class JavOrganizer(_PluginBase):
                 continue
         return tuple(roots)
 
-    def run_qb_ed2k(self, only_file: Optional[Path] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _ed2k_month() -> str:
+        try:
+            clock = datetime.now(ZoneInfo(str(getattr(settings, "TZ", "Asia/Shanghai"))))
+        except (ValueError, ZoneInfoNotFoundError):
+            clock = datetime.now().astimezone()
+        return clock.strftime("%Y-%m")
+
+    def _queue_organized_ed2k(self, number, source, target, event_data, moved_source, verified_qb_file) -> None:
+        if not self._ed2k or (source and not self._is_in_local_watch(str(source))):
+            return
+        event_data = event_data or {}
+        try:
+            torrent_hash = str(event_data.get("download_hash") or "")
+            downloader = str(event_data.get("downloader") or "") if torrent_hash else ""
+            source_text = str(source.resolve()) if source else ""
+            use_target = target.storage == "local" and source and not source.is_file() and (moved_source or torrent_hash)
+            self._ed2k.enqueue(
+                self._ed2k_month(), number, source_text, str(Path(target.path).resolve()) if use_target else "",
+                downloader, torrent_hash, verified_qb_file,
+            )
+            threading.Thread(target=self.run_qb_ed2k, daemon=True).start()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[JavOrganizer] ED2K 入队失败 ({number}): {exc}")
+
+    def run_qb_ed2k(self, force: bool = False) -> Dict[str, Any]:
         library = self._ed2k
         if not self._enabled or not library:
             return {"success": False, "message": "请开启并保存 qB ED2K 收集"}
-        if only_file:
-            only_file = only_file.resolve()
-        elif not self._ed2k_scan_lock.acquire(blocking=False):
-            return {"success": False, "message": "ED2K 扫描正在运行"}
-
-        added = 0
-        errors = []
-        roots = self._ed2k_watch_roots()
+        if not self._ed2k_scan_lock.acquire(blocking=False):
+            return {"success": False, "message": "ED2K 队列正在处理"}
         try:
-            services = self._get_qb_services(allow_fallback_all=True)
-            if not services and not only_file:
-                errors.append("qB 下载器不可用")
-            for name, qb in services:
-                try:
-                    torrents = qb.get_completed_torrents()
-                    if torrents is None:
-                        if not only_file:
-                            errors.append(f"无法读取 qB [{name}] 的已完成任务")
-                        continue
-                    for torrent in torrents:
-                        if only_file:
-                            content = qb_value(torrent, "content_path") or qb_value(torrent, "save_path")
-                            if not content or not within(only_file, Path(content).resolve()):
-                                continue
-                        try:
-                            count, pending = library.collect(name, qb, torrent, roots, only_file=only_file)
-                        except Exception as exc:
-                            if not only_file or Path(content).resolve() == only_file:
-                                errors.append(f"qB [{name}]: {exc}")
-                            continue
-                        added += count
-                        errors.extend(pending)
-                except Exception as exc:
-                    if not only_file:
-                        errors.append(f"qB [{name}]: {exc}")
-            if added or errors:
-                logger.info(f"[JavOrganizer] ED2K 已读取 {added} 个视频，失败 {len(errors)} 个")
+            added, errors = library.collect_organized(
+                self._get_qb_services(allow_fallback_all=True), self._ed2k_watch_roots(), force=force
+            )
+            if added:
+                logger.info(f"[JavOrganizer] ED2K 已新增 {added} 条整理记录，并更新月度 Excel")
             if errors:
                 logger.warning(f"[JavOrganizer] ED2K 收集待重试: {errors[0]}")
             return {"success": not errors, "added": added, "errors": errors[:10]}
         finally:
-            if not only_file:
-                self._ed2k_scan_lock.release()
-
-    def _collect_ed2k_after_native_move(self, parsed, source, target, event_data) -> None:
-        library = self._ed2k
-        if not (library and source and target.storage == "local" and event_data and event_data.get("download_hash")):
-            return
-        if source.is_file() or not self._is_in_local_watch(str(source)):
-            return
-        name = event_data.get("downloader")
-        service = dict(self._get_qb_services(allow_fallback_all=True)).get(name)
-        if service is None:
-            return
-        try:
-            target_file = Path(target.path)
-            size = getattr(event_data.get("fileitem"), "size", None)
-            library.record_native_move(
-                name, service, event_data["download_hash"], parsed.number, source, target_file, size
-            )
-        except Exception as exc:
-            logger.warning(f"[JavOrganizer] 本地移动后读取 ED2K 失败 ({parsed.number}): {exc}")
+            self._ed2k_scan_lock.release()
 
     def run_mteam_batch(
         self,
@@ -1989,21 +1997,26 @@ class JavOrganizer(_PluginBase):
             )
             min_seeders = max(0, int(cfg.get("mteam_min_seeders", 2) or 0))
             max_size_gb = float(cfg.get("mteam_max_size_gb", 15) or 0)
-            min_free_gb = float(cfg.get("mteam_min_free_gb", 100) or 0)
+            min_free_gb = max(0, float(cfg.get("mteam_min_free_gb", 100) or 0))
+            min_free_bytes = int(min_free_gb * GIB)
             max_pages = max(1, min(50, int(cfg.get("mteam_max_pages", 20) or 20)))
             watch_dirs = self._watch_local_dirs()
             download_dir = (watch_dirs[0] if watch_dirs else "/pt/小姐姐") + "/"
 
-            disk_path = watch_dirs[0] if watch_dirs and Path(watch_dirs[0]).exists() else "/pt"
-            du = shutil.disk_usage(disk_path)
-            free_gb = round(du.free / (1024 ** 3), 1)
-
-            if not dry_run and min_free_gb > 0 and free_gb < min_free_gb:
+            reported = {name: reported_free_bytes(qb) for name, qb in qb_services}
+            space_gb = {name: round(value / GIB, 1) if value is not None else None for name, value in reported.items()}
+            free_gb = max((value for value in space_gb.values() if value is not None), default=None)
+            usable_qb = [(name, qb) for name, qb in qb_services
+                         if reported[name] is not None and reported[name] >= min_free_bytes]
+            remaining = {name: reported[name] for name, _ in usable_qb}
+            if not dry_run and not usable_qb:
                 return {
                     "success": True,
                     "skipped": True,
-                    "reason": f"磁盘剩余空间 {free_gb}GB 低于保护阈值 {min_free_gb}GB，暂停推种",
+                    "reason": (f"可读的 qB 剩余空间均低于保留值 {min_free_gb:g} GiB"
+                               if free_gb is not None else "未能读取任何 qB 的剩余空间，暂停推种"),
                     "disk_free_gb": free_gb,
+                    "qb_free_gb": space_gb,
                 }
 
             active_qb = 0
@@ -2034,6 +2047,7 @@ class JavOrganizer(_PluginBase):
                     "skipped": True,
                     "reason": f"qB 中已有 {active_qb} 个 JavOrganizer 任务下载中（上限 {max_active}），等待完成后再拉取",
                     "disk_free_gb": free_gb,
+                    "qb_free_gb": space_gb,
                     "active_qb": active_qb,
                     "allowed_slots": 0,
                 }
@@ -2046,7 +2060,7 @@ class JavOrganizer(_PluginBase):
             done_numbers = self._done_numbers_from_history()
             seen_batch: set[str] = set()
             items_out: List[Dict[str, Any]] = []
-            skipped = {"not_free": 0, "no_number": 0, "seeders": 0, "size": 0, "no_sub": 0, "dup": 0}
+            skipped = {"not_free": 0, "no_number": 0, "seeders": 0, "size": 0, "no_sub": 0, "dup": 0, "disk_space": 0}
             scanned_pages = 0
             target_count = batch_limit if dry_run else allowed_slots
 
@@ -2117,7 +2131,7 @@ class JavOrganizer(_PluginBase):
                     if seeders < min_seeders:
                         skipped["seeders"] += 1
                         continue
-                    size_bytes = int(item.get("size") or 0)
+                    size_bytes = max(0, int(item.get("size") or 0))
                     size_gb = round(size_bytes / (1024 ** 3), 2)
                     if max_size_gb > 0 and size_gb > max_size_gb:
                         skipped["size"] += 1
@@ -2152,6 +2166,15 @@ class JavOrganizer(_PluginBase):
                         items_out.append(entry)
                         continue
 
+                    eligible_qb = [(name, qb) for name, qb in usable_qb
+                                   if remaining[name] >= min_free_bytes + size_bytes]
+                    if not eligible_qb:
+                        skipped["disk_space"] += 1
+                        continue
+                    target_name, target_qb = min(
+                        eligible_qb,
+                        key=lambda pair: (active_per_qb.get(pair[0], 0), total_per_qb.get(pair[0], 0)),
+                    )
                     torrent_bytes = MTeamClient.fetch_torrent_bytes(
                         apikey=apikey,
                         domain=domain,
@@ -2162,12 +2185,8 @@ class JavOrganizer(_PluginBase):
                         logger.warn(f"[JavOrganizer] 获取馒头种子文件失败: {num} (id={tid})")
                         continue
 
-                    target_name, target_qb = min(
-                        qb_services,
-                        key=lambda pair: (active_per_qb.get(pair[0], 0), total_per_qb.get(pair[0], 0)),
-                    )
                     mp_tag = str(getattr(settings, "TORRENT_TAG", "") or "MOVIEPILOT").strip()
-                    tags = list(dict.fromkeys([t for t in (mp_tag, "JavOrganizer", "LTX" if feat["is_ltx"] else "") if t]))
+                    tags = list(dict.fromkeys(t for t in (mp_tag, "JavOrganizer", "R18", "LTX" if feat["is_ltx"] else "") if t))
                     ok, _ = target_qb.add_torrent(
                         content=torrent_bytes,
                         is_paused=False,
@@ -2175,6 +2194,7 @@ class JavOrganizer(_PluginBase):
                         tag=tags,
                     )
                     if ok:
+                        remaining[target_name] -= size_bytes
                         active_per_qb[target_name] = active_per_qb.get(target_name, 0) + 1
                         total_per_qb[target_name] = total_per_qb.get(target_name, 0) + 1
                         entry["downloader"] = target_name
@@ -2214,6 +2234,7 @@ class JavOrganizer(_PluginBase):
                 "success": True,
                 "dry_run": dry_run,
                 "disk_free_gb": free_gb,
+                "qb_free_gb": space_gb,
                 "active_qb": active_qb,
                 "allowed_slots": allowed_slots,
                 "scanned_pages": scanned_pages,
@@ -2301,13 +2322,14 @@ class JavOrganizer(_PluginBase):
                 if matched_hash and matched_qb_inst:
                     if self._ed2k:
                         try:
-                            _, errors = self._ed2k.collect(
-                                matched_qb_name, matched_qb_inst, matched_torrent, watch_roots
+                            ready = self._ed2k.can_clean(
+                                matched_qb_name, matched_qb_inst, matched_torrent, source, watch_roots
                             )
                         except Exception as exc:
-                            errors = [str(exc)]
-                        if errors:
-                            logger.warning(f"[JavOrganizer] 等待 ED2K 收集后再清理种子 {matched_hash[:12]}: {errors[0]}")
+                            logger.warning(f"[JavOrganizer] 读取 ED2K 清理记录失败 ({matched_hash[:12]}): {exc}")
+                            ready = False
+                        if not ready:
+                            logger.debug(f"[JavOrganizer] 等待待清理种子的已整理视频写入 ED2K: {matched_hash[:12]}")
                             continue
                     if matched_qb_inst.delete_torrents(delete_file=True, ids=[matched_hash]):
                         self._mteam_store.mark_cleanup(row["id"], "deleted")
@@ -2337,17 +2359,32 @@ class JavOrganizer(_PluginBase):
     def api_scan_ed2k(self):
         if not self._enabled or not self._ed2k:
             return {"success": False, "message": "请开启并保存 qB ED2K 收集"}
-        threading.Thread(target=self.run_qb_ed2k, daemon=True).start()
-        return {"success": True, "message": "已请求后台扫描，完成后可下载 Excel"}
+        threading.Thread(target=self.run_qb_ed2k, kwargs={"force": True}, daemon=True).start()
+        return {"success": True, "message": "已请求处理已整理视频的 ED2K 队列"}
 
-    def api_ed2k_export(self):
+    def api_ed2k_month(self):
+        return {"month": self._ed2k_month()}
+
+    def api_qb_space(self):
+        rows = []
+        for name, qb in self._get_qb_services():
+            free = reported_free_bytes(qb)
+            rows.append({"name": name, "free_gib": round(free / GIB, 1) if free is not None else None})
+        return {"downloaders": rows}
+
+    def api_ed2k_export(self, month: str = ""):
+        month = month.strip() or self._ed2k_month()
+        try:
+            filename = Ed2kLibrary.report_name(month)
+        except ValueError as exc:
+            return Response(content=str(exc), status_code=400, media_type="text/plain")
         self._data_dir.mkdir(parents=True, exist_ok=True)
         path = self._data_dir / "ed2k.db"
         library = self._ed2k or Ed2kLibrary(path)
         return Response(
-            content=library.export_xlsx(),
+            content=library.export_xlsx(month),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": 'attachment; filename="javorganizer-ed2k.xlsx"', "Cache-Control": "no-store"},
+            headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
         )
 
     def api_naming_preview(self, config: dict):
@@ -3536,10 +3573,14 @@ class JavOrganizer(_PluginBase):
                 _field("VTextField", "local_watch_interval", "本地扫描间隔(分钟)", md=4, type="number"),
                 _switch("local_watch_run_once", "保存后立即扫描一次本地目录", md=4),
             ),
-            *_section_header("qB 完成视频的 ED2K 链接", "保存后自动收集 qB 已下载完成、位于待整理目录内的视频。MoviePilot 必须能读取 qB 中显示的下载路径。"),
-            _row(_switch("qb_ed2k_enabled", "启用 qB ED2K 收集", md=12)),
+            *_section_header("整理后自动生成 ED2K", "整理成功后读取已配置 qB 待整理目录中的对应视频，按整理月份更新 Excel。"),
             _row(
-                _button("立即扫描 ED2K", """
+                _switch("qb_ed2k_enabled", "启用整理后 qB ED2K 收集", md=6),
+                _field("VTextField", "ed2k_month", "导出月份", md=6, placeholder="留空为本月",
+                       hint="例如 2026-12；输入 legacy 可导出旧版无月份记录。", persistentHint=True),
+            ),
+            _row(
+                _button("重试 ED2K 队列", """
                     async () => {
                         try {
                             const res = await window.MoviePilotAPI.post('plugin/JavOrganizer/scan_ed2k', {});
@@ -3547,21 +3588,27 @@ class JavOrganizer(_PluginBase):
                         } catch (e) { model.ed2k_message = String(e.message || e); }
                     }
                 """, md=3),
-                _button("下载 ED2K Excel", """
+                _button("下载月度 ED2K Excel", """
                     async () => {
                         try {
-                            const res = await window.MoviePilotAPI.get('plugin/JavOrganizer/ed2k.xlsx', {responseType: 'blob'});
+                            let month = String(model.ed2k_month || '').trim();
+                            if (!month) {
+                                const info = await window.MoviePilotAPI.get('plugin/JavOrganizer/ed2k_month');
+                                month = (info.data || info).month;
+                            }
+                            if (!/^(legacy|[0-9]{4}-(0[1-9]|1[0-2]))$/.test(month)) throw new Error('请输入 YYYY-MM 或 legacy');
+                            const res = await window.MoviePilotAPI.get('plugin/JavOrganizer/ed2k.xlsx?month=' + encodeURIComponent(month), {responseType: 'blob'});
                             const blob = res instanceof Blob ? res : res.data;
                             if (!(blob instanceof Blob) || !blob.type.includes('spreadsheetml')) throw new Error('Excel 下载失败');
                             const url = URL.createObjectURL(blob);
                             const link = document.createElement('a');
                             link.href = url;
-                            link.download = 'javorganizer-ed2k.xlsx';
+                            link.download = 'javorganizer-ed2k-' + month + '.xlsx';
                             document.body.appendChild(link);
                             link.click();
                             link.remove();
                             setTimeout(() => URL.revokeObjectURL(url), 1000);
-                            model.ed2k_message = '已下载 Excel';
+                            model.ed2k_message = '已下载 ' + link.download;
                         } catch (e) { model.ed2k_message = String(e.message || e); }
                     }
                 """, md=3),
@@ -3816,7 +3863,20 @@ class JavOrganizer(_PluginBase):
                                 _field("VTextField", "mteam_max_active", "qB 最大同时下载数", md=3, type="number"),
                                 _field("VTextField", "mteam_batch_limit", "单轮最多推送部数", md=3, type="number"),
                                 _field("VTextField", "mteam_max_size_gb", "单部体积上限(GB)", md=3, type="number", hint="填 0 表示不限制体积", persistentHint=True),
-                                _field("VTextField", "mteam_min_free_gb", "/pt 最低剩余空间(GB)", md=3, type="number"),
+                                _field("VTextField", "mteam_min_free_gb", "qB 最低保留空间 (GiB)", md=3, type="number", min=0),
+                            ),
+                            _row(
+                                _field("VTextField", "qb_space_message", "qB 当前剩余空间", md=8, readonly=True,
+                                       hint="读取 qB 默认保存盘的 WebUI 数值；投种时自动刷新。", persistentHint=True),
+                                _button("读取 qB 剩余空间", """
+                                    async () => {
+                                        try {
+                                            const res = await window.MoviePilotAPI.get('plugin/JavOrganizer/qb_space');
+                                            const rows = (res.data || res).downloaders || [];
+                                            model.qb_space_message = rows.length ? rows.map(row => row.name + '：' + (row.free_gib == null ? '读取失败' : row.free_gib + ' GiB')).join('；') : '没有可用的 qB 下载器';
+                                        } catch (e) { model.qb_space_message = String(e.message || e); }
+                                    }
+                                """),
                             ),
                             _row(
                                 _switch("qb_auto_delete_enabled", "整理完成后自动删种", md=6),
@@ -3990,6 +4050,7 @@ class JavOrganizer(_PluginBase):
             "proxy": "",
             "qb_downloaders": [],
             "qb_ed2k_enabled": False,
+            "ed2k_month": "",
             "ed2k_message": "",
             "target_storage": "u115",
             "local_transfer_mode": "link",
@@ -4072,6 +4133,7 @@ class JavOrganizer(_PluginBase):
             "mteam_min_seeders": 2,
             "mteam_max_size_gb": 15,
             "mteam_min_free_gb": 100,
+            "qb_space_message": "",
             "mteam_interval": 5,
             "mteam_max_pages": 20,
             "qb_auto_delete_enabled": True,

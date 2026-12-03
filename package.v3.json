@@ -19,15 +19,16 @@
   },
   "JavOrganizer": {
     "name": "JavOrganizer",
-    "description": "115 与本地自动入库，按分类和演员整理目录，支持 qB ED2K Excel 导出、备用刮削与 AI 翻译。",
+    "description": "115 与本地自动入库，按分类和演员整理目录，整理后自动生成 qB ED2K 月度 Excel，支持备用刮削与 AI 翻译。",
     "labels": "115,qB,整理,刮削,ED2K",
-    "version": "1.2.5",
+    "version": "1.2.6",
     "icon": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png",
     "author": "wei9527633 / Sunytshine",
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
     "level": 1,
     "system_version": ">=3.2.6,<4",
     "history": {
+      "v1.2.6": "整理后自动生成 qB ED2K 月报；投种使用 qB WebUI 剩余空间并添加 R18 标签；补充 Sunytshine 作者署名。",
       "v1.2.5": "媒体库目录支持手填；更新目录命名模板并加入预览；新增 qB ED2K 收集和 Excel 导出；合入上游 1.2.4 的本地入库、刮削和馒头修复。",
       "v1.2.1": "新增可选 FC2 官方备用刮削源；普通来源都失败时再尝试 FC2 官方源与 ThePornDB。",
       "v1.2.0": "目录下拉仅保留云下载；支持读取当前 AI 模型、NGi 风格命名与分类规则，并增加 ThePornDB API Key 刮削源。"

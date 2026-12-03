@@ -9,8 +9,9 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -32,6 +33,9 @@ fc2_official = importlib.import_module("javorganizer.scrapers.fc2_official")
 translator = importlib.import_module("javorganizer.translator")
 engine_module = importlib.import_module("javorganizer.scrapers.engine")
 ed2k = importlib.import_module("javorganizer.ed2k")
+qbspace = importlib.import_module("javorganizer.qbspace")
+parser = importlib.import_module("javorganizer.parser")
+mteam = importlib.import_module("javorganizer.mteam")
 
 
 class Response:
@@ -140,41 +144,135 @@ class FeatureTests(unittest.TestCase):
             expected = MD4.new(MD4.new(data).digest() + MD4.new().digest()).hexdigest().upper()
             self.assertEqual(ed2k.ed2k_link(path, path.name, len(data))[0], expected)
 
-    def test_ed2k_collects_completed_qb_videos_and_exports_two_columns(self):
+    @staticmethod
+    def _ed2k_rows(workbook_bytes):
+        with ZipFile(BytesIO(workbook_bytes)) as workbook:
+            sheet = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+        ns = {"x": ed2k.SHEET_NS}
+        return [[cell.text for cell in row.findall("x:c/x:is/x:t", ns)] for row in sheet.findall(".//x:sheetData/x:row", ns)]
+
+    def test_ed2k_only_collects_organized_completed_qb_videos(self):
         with TemporaryDirectory() as temp:
-            base = Path(temp)
+            base = Path(temp).resolve()
             source = base / "incoming"
             source.mkdir()
             library = ed2k.Ed2kLibrary(base / "ed2k.db")
             file = source / "ABC-123.mp4"
             file.write_bytes(b"abc")
+            other = source / "ABD-456.mp4"
+            other.write_bytes(b"def")
             torrent = {"hash": "test-hash", "save_path": str(base), "content_path": str(source), "progress": 1}
             entry = {"name": file.name, "progress": 1, "size": 4}
-            entries = [entry, {"name": "../ABD-456.mp4", "progress": 1, "size": 3}]
-            qb = types.SimpleNamespace(get_files=lambda torrent_hash: entries)
-            self.assertEqual(library.collect("qb", qb, {**torrent, "progress": .99}, (source,)), (0, []))
-            count, errors = library.collect("qb", qb, torrent, (source,))
+            entries = [entry, {"name": other.name, "progress": 1, "size": 3},
+                       {"name": "../ABD-456.mp4", "progress": 1, "size": 3}]
+            qb = types.SimpleNamespace(get_files=lambda torrent_hash: entries, get_completed_torrents=lambda: [torrent])
+            services = [("qb", qb)]
+            self.assertEqual(library.collect_organized(services, (source,)), (0, []))
+            library.enqueue("2026-11", "ABC-123", str(file))
+            torrent["progress"] = .99
+            self.assertEqual(library.collect_organized(services, (source,)), (0, []))
+            torrent["progress"] = 1
+            count, errors = library.collect_organized(services, (source,), force=True)
             self.assertEqual(count, 0)
             self.assertTrue(errors)
+            self.assertFalse(library.can_clean("qb", qb, torrent, file, (source,)))
+
             entry["size"] = 3
-            self.assertEqual(library.collect("qb", qb, torrent, (source,)), (1, []))
-            self.assertEqual(library.collect("qb", qb, torrent, (source,)), (0, []))
+            self.assertEqual(library.collect_organized(services, (source,), force=True), (1, []))
+            self.assertFalse(library.can_clean("qb", qb, torrent, file, (source,)))
+            self.assertEqual(library.collect_organized(services, (source,)), (0, []))
+            library.enqueue("2026-12", "ABD-456")  # 115 event: match by number, within the configured qB path.
+            self.assertEqual(library.collect_organized(services, (source,)), (1, []))
+            self.assertTrue(library.can_clean("qb", qb, torrent, file, (source,)))
 
-            second = source / "ABC-456.mp4"
-            target = base / "renamed.mp4"
-            target.write_bytes(b"moved")
-            qb.get_files = lambda torrent_hash: [{"name": second.name, "progress": 1, "size": 5}]
-            library.record_native_move("qb", qb, "after-move", "ABC-456", second, target, 5)
-            self.assertEqual(library.collect("qb", qb, {**torrent, "hash": "after-move", "content_path": str(second)}, (source,)), (0, []))
+            for month, number in [("2026-11", "ABC-123"), ("2026-12", "ABD-456")]:
+                workbook = base / "ed2k" / f"javorganizer-ed2k-{month}.xlsx"
+                rows = self._ed2k_rows(workbook.read_bytes())
+                self.assertEqual(rows[0], ["番号", "ED2K"])
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(len(rows[1]), 2)
+                self.assertEqual(rows[1][0], number)
+                self.assertTrue(rows[1][1].startswith(f"ed2k://|file|{number}.mp4|3|"))
+            with self.assertRaises(ValueError):
+                library.export_xlsx("../2026-12")
 
-            with ZipFile(BytesIO(library.export_xlsx())) as workbook:
-                sheet = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
-            ns = {"x": ed2k.SHEET_NS}
-            rows = [[cell.text for cell in row.findall("x:c/x:is/x:t", ns)] for row in sheet.findall(".//x:sheetData/x:row", ns)]
-            self.assertEqual(rows[0], ["番号", "ED2K"])
-            self.assertEqual([row[0] for row in rows[1:]], ["ABC-123", "ABC-456"])
-            self.assertTrue(all(len(row) == 2 for row in rows))
-            self.assertTrue(rows[2][1].startswith("ed2k://|file|ABC-456.mp4|5|"))
+    def test_ed2k_verified_move_survives_qb_missing_file_state_and_restart(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            folder = base / "downloads"
+            folder.mkdir()
+            source = folder / "ABC-789.mp4"
+            source.write_bytes(b"moved")
+            library = ed2k.Ed2kLibrary(base / "ed2k.db")
+            torrent = {"hash": "move-hash", "save_path": str(folder), "content_path": str(source), "progress": 1}
+            qb = types.SimpleNamespace(
+                get_files=lambda tid: [{"name": source.name, "progress": 1, "size": 5}],
+                get_completed_torrents=lambda: [torrent],
+            )
+            verified = library.verify_before_move([("qb", qb)], source, (folder,))
+            self.assertIsNotNone(verified)
+            self.assertEqual(len(self._ed2k_rows(library.export_xlsx("2026-12"))), 1)
+            target = source.rename(base / "after-organize.mp4")
+            library.enqueue("2026-12", "ABC-789", source=str(source), moved_to=str(target), verified=verified)
+            restarted = ed2k.Ed2kLibrary(library.path)
+            self.assertEqual(restarted.collect_organized([], (folder,)), (1, []))
+            rows = self._ed2k_rows(restarted.export_xlsx("2026-12"))
+            self.assertEqual(rows[1][0], "ABC-789")
+            self.assertTrue(rows[1][1].startswith("ed2k://|file|ABC-789.mp4|5|"))
+
+    def test_ed2k_preserves_legacy_links_without_assigning_an_invented_month(self):
+        with TemporaryDirectory() as temp:
+            library = ed2k.Ed2kLibrary(Path(temp) / "ed2k.db")
+            link = "ed2k://|file|OLD-123.mp4|3|A448017AAF21D8525FC10AE87AA6729D|/"
+            with library._connect() as conn:
+                conn.execute("INSERT INTO links(number, size, digest, link) VALUES (?, ?, ?, ?)",
+                             ("OLD-123", 3, "A448017AAF21D8525FC10AE87AA6729D", link))
+            self.assertEqual(self._ed2k_rows(library.export_xlsx("legacy")), [["番号", "ED2K"], ["OLD-123", link]])
+            self.assertEqual(self._ed2k_rows(library.export_xlsx("2026-12")), [["番号", "ED2K"]])
+
+    def test_mteam_reserves_qb_reported_space_and_adds_r18_tag(self):
+        source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "run_mteam_batch")
+        gib = qbspace.GIB
+        def service(free):
+            return types.SimpleNamespace(
+                qbc=types.SimpleNamespace(sync_maindata=lambda rid: {"server_state": {"free_space_on_disk": free}}),
+                get_torrents=lambda: ([], False), add_torrent=Mock(return_value=(True, [])),
+            )
+        low, unreadable, good = service(9 * gib), service(None), service(13 * gib)
+        rows = [
+            {"id": "1", "name": "START-663", "size": 2 * gib, "status": {"seeders": 5}},
+            {"id": "2", "name": "START-664", "size": 2 * gib, "status": {"seeders": 5}},
+        ]
+        client = types.SimpleNamespace(search_adult=Mock(return_value=(rows, 1)), fetch_torrent_bytes=Mock(return_value=b"torrent"))
+        scope = {
+            "Any": Any, "Dict": Dict, "Optional": Optional, "List": List, "GIB": gib,
+            "reported_free_bytes": qbspace.reported_free_bytes, "MTeamClient": client,
+            "time": types.SimpleNamespace(sleep=lambda _: None), "logger": Mock(),
+            "settings": types.SimpleNamespace(TORRENT_TAG="MOVIEPILOT"), "parse_file": parser.parse_file,
+            "detect_mteam_features": mteam.detect_mteam_features,
+        }
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
+        store = Mock()
+        store.get_state.return_value = "1"
+        store.is_already_pushed.return_value = False
+        plugin = types.SimpleNamespace(
+            _enabled=True, _mteam_lock=Lock(), _mteam_store=store,
+            _get_mteam_site_config=lambda: ("test", "example.test", False),
+            _get_qb_services=lambda: [("low", low), ("unreadable", unreadable), ("good", good)],
+            _config={"mteam_min_free_gb": 10, "mteam_only_free": False, "mteam_max_pages": 1},
+            _watch_local_dirs=lambda: ["/downloads"], _done_numbers_from_history=lambda: set(),
+        )
+        result = scope["run_mteam_batch"](plugin)
+        self.assertEqual(result["qb_free_gb"], {"low": 9, "unreadable": None, "good": 13})
+        self.assertEqual(result["pushed"], 1)
+        self.assertEqual(result["skipped"]["disk_space"], 1)
+        low.add_torrent.assert_not_called()
+        unreadable.add_torrent.assert_not_called()
+        good.add_torrent.assert_called_once()
+        self.assertEqual(good.add_torrent.call_args.kwargs["tag"], ["MOVIEPILOT", "JavOrganizer", "R18"])
 
     def test_theporndb_uses_bearer_key_and_maps_details(self):
         class Client:
