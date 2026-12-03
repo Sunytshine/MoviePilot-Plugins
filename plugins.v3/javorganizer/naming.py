@@ -84,10 +84,10 @@ def migrate_naming_config(config: Dict[str, Any]) -> bool:
 
 
 def validate_naming_templates(config: Dict[str, Any]) -> None:
-    _env.parse(normalize_directory_template(config.get("directory_template")))
+    _env.from_string(normalize_directory_template(config.get("directory_template")))
     for key in ("video_template", "video_suffix_template", "resolution_template", "media_title_template"):
         if config.get(key):
-            _env.parse(str(config[key]))
+            _env.from_string(str(config[key]))
 
 
 def _category(parsed: ParsedFile, config: Dict[str, Any]) -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import ast
+import json
 import sys
 import types
 import unittest
@@ -56,6 +57,7 @@ class FeatureTests(unittest.TestCase):
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
         method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "get_form")
         scope = {
+            "json": json,
             "Any": Any, "Dict": Dict, "List": List, "Optional": Optional, "Tuple": Tuple,
             "WATERMARK_STYLES": [], "WATERMARK_FONTS": [], "list_custom_font_files": lambda: [],
             "DEFAULT_TARGET_ROOT": "/云下载",
@@ -110,6 +112,31 @@ class FeatureTests(unittest.TestCase):
         _, _, relative = router.build_target_paths(parsed, default_root="/云下载", meta=meta, naming=config, library_root="/云下载")
         self.assertEqual(relative, "自定义/ABC/ABC-123/演员 ABC-123-中字-有码.mp4")
         self.assertIn("<title>演员 ABC-123 标题</title>", nfo.build_nfo_xml(meta, parsed, "ABC-123", title_override=naming.media_title(parsed, meta, {})))
+
+    def test_live_preview_uses_unsaved_naming_rules_and_sidecar_mode(self):
+        tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))
+        plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
+        method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name == "api_naming_preview")
+        from pathlib import PurePosixPath
+        scope = {"__package__": "javorganizer", "PurePosixPath": PurePosixPath,
+                 "build_target_paths": router.build_target_paths, "normalize_library_root": router.normalize_library_root,
+                 "DEFAULT_TARGET_ROOT": router.DEFAULT_TARGET_ROOT, "media_title": naming.media_title,
+                 "ParsedFile": models.ParsedFile, "JavMetadata": models.JavMetadata, "ActorInfo": models.ActorInfo}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
+        preview = scope["api_naming_preview"]
+        config = {"target_115_root": "/media/jav", "category_rules": "^ABC-123$ => 收藏",
+                  "directory_template": '{{ category }}/{{ actor | default("待确认", true) }}/{{ number }}',
+                  "video_template": "{{ number | lower }}", "video_suffix_template": "{{ resolution }}",
+                  "multi_actor_threshold": "3", "multi_actor_label": "合演",
+                  "artwork_name_mode": "plain"}
+        result = preview(None, config)
+        self.assertTrue(result["success"])
+        single, group, unknown, *_ = result["examples"]
+        self.assertEqual(single["path"], "/media/jav/收藏/演员甲/ABC-123/abc-123-4K.mp4")
+        self.assertEqual(single["sidecars"], ["abc-123-4K.nfo", "poster.jpg", "fanart.jpg", "abc-123-4K.chs.srt"])
+        self.assertIn("/合演/XYZ-456/xyz-456-CD1.mp4", group["path"])
+        self.assertIn("/待确认/ABC-789/", unknown["path"])
+        self.assertFalse(preview(None, {"video_template": "{{ number | missing_filter }}"})["success"])
 
     def test_path_does_not_escape_root(self):
         parsed = models.ParsedFile(raw_name="ABC-123.mp4", number="ABC-123")

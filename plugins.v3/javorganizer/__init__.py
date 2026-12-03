@@ -63,7 +63,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.7"
+    plugin_version = "1.2.8"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -2352,16 +2352,21 @@ class JavOrganizer(_PluginBase):
         try:
             validate_naming_templates(config)
             samples = [
-                ("FC2-PPV-1234567", "fc2", []),
-                ("300MIUM-123", "amateur", ["示例演员"]),
-                ("ABC-123", "censored", ["示例演员"]),
-                ("XYZ-456", "censored", []),
+                ("单人主演 · 破解 / 中字 / 4K", "ABC-123", "ltx", ["演员甲"],
+                 {"has_chinese_sub": True, "is_cracked": True, "is_ltx": True, "is_4k": True}),
+                ("四人合演 · 分集", "XYZ-456", "censored", ["演员甲", "演员乙", "演员丙", "演员丁"],
+                 {"part_suffix": "-CD1"}),
+                ("未标注演员", "ABC-789", "censored", [], {}),
+                ("FC2", "FC2-PPV-1234567", "fc2", [], {"is_uncensored": True}),
+                ("素人", "300MIUM-123", "amateur", ["演员甲"], {}),
             ]
-            files = []
+            examples = []
             root = normalize_library_root(str(config.get("target_115_root") or DEFAULT_TARGET_ROOT))
-            for number, category, actor_names in samples:
-                parsed = ParsedFile(raw_name=f"{number}.mp4", number=number, category=category, is_uncensored=category == "fc2")
-                meta = JavMetadata(number=number, title="示例标题", actors=[ActorInfo(name=name) for name in actor_names])
+            for label, number, category, actor_names, features in samples:
+                parsed = ParsedFile(raw_name=f"{number}{features.get('part_suffix', '')}.mp4",
+                                    number=number, category=category, **features)
+                meta = JavMetadata(number=number, title="示例标题", studio="示例厂商", release_date="2026-01-01",
+                                   actors=[ActorInfo(name=name) for name in actor_names])
                 _, file, _ = build_target_paths(
                     parsed,
                     default_root=root,
@@ -2369,9 +2374,11 @@ class JavOrganizer(_PluginBase):
                     naming=config,
                 )
                 stem = PurePosixPath(file).stem
-                poster = "poster.jpg" if config.get("artwork_name_mode") == "plain" else f"{stem}-poster.jpg"
-                files.append(f"{file}\n  {stem}.nfo   {poster}   {stem}.chs.srt")
-            return {"success": True, "preview": "\n\n".join(files)}
+                prefix = "" if config.get("artwork_name_mode") == "plain" else f"{stem}-"
+                examples.append({"label": label, "path": file, "nfo_title": media_title(parsed, meta, config),
+                                 "sidecars": [f"{stem}.nfo", f"{prefix}poster.jpg", f"{prefix}fanart.jpg", f"{stem}.chs.srt"]})
+            return {"success": True, "examples": examples,
+                    "preview": "\n\n".join(f"{example['path']}\n  " + "   ".join(example["sidecars"]) for example in examples)}
         except (TemplateError, TypeError, ValueError) as exc:
             return {"success": False, "message": f"命名规则有误：{exc}"}
 
@@ -3338,6 +3345,45 @@ class JavOrganizer(_PluginBase):
         dir_options = self._fetch_u115_dir_options()
         qb_options = self._fetch_qb_downloader_options()
 
+        preview_fields = {
+            "target_115_root", "directory_template", "directory_max_bytes", "artwork_name_mode",
+            "video_template", "video_suffix_template", "media_title_template",
+            "unknown_actor", "multi_actor_threshold", "multi_actor_label", "subtitle_yes", "subtitle_no",
+            "resolution_types", "resolution_template", "resolution_unknown", "category_rules",
+        } | {f"category_{key}" for key in CATEGORY_DEFAULTS} | {f"mosaic_{key}" for key in MOSAIC_DEFAULTS}
+
+        def _preview_event(field: Optional[str] = None) -> str:
+            # FormRender's explicit update handler replaces its built-in model setter.
+            assign = f"model[{json.dumps(field)}] = value;" if field else ""
+            return "(value) => {" + assign + """
+                const key = Symbol.for('javorganizer.naming.preview');
+                const states = window[key] ??= new WeakMap();
+                if (!states.has(model)) {
+                    states.set(model, {revision: 0});
+                    // Keep the reactive preview out of the config JSON sent when saving.
+                    Object.defineProperty(model, 'naming_preview_result', {value: null, configurable: true, writable: true, enumerable: false});
+                }
+                const state = states.get(model);
+                const revision = ++state.revision;
+                clearTimeout(state.timer);
+                state.timer = setTimeout(async () => {
+                    const config = {};
+                    for (const key of """ + json.dumps(sorted(preview_fields)) + """) {
+                        if (key in model) config[key] = model[key];
+                    }
+                    try {
+                        const res = await window.MoviePilotAPI.post('plugin/JavOrganizer/naming_preview', config);
+                        const data = res.data ?? res;
+                        if (revision !== state.revision) return;
+                        model.naming_preview_result = data.success && Array.isArray(data.examples)
+                            ? {examples: data.examples}
+                            : {error: data.message || '未能生成预览，请重新刷新。'};
+                    } catch (e) {
+                        if (revision === state.revision) model.naming_preview_result = {error: String(e.message || e)};
+                    }
+                }, """ + ("350" if field else "0") + """);
+            }"""
+
         def _col(item: dict, md: int = 6, sm: Optional[int] = None) -> dict:
             props: Dict[str, Any] = {"cols": 12, "md": md}
             if sm is not None:
@@ -3362,6 +3408,8 @@ class JavOrganizer(_PluginBase):
             if extra.get("hint") or extra.get("persistentHint"):
                 props["hideDetails"] = False
             props.update(extra)
+            if model in preview_fields:
+                props["onUpdate:modelValue"] = _preview_event(model)
             return _col({"component": comp, "props": props}, md=md)
 
         def _row(*cols: dict) -> dict:
@@ -3583,24 +3631,6 @@ class JavOrganizer(_PluginBase):
                 _field("VTextField", "multi_actor_threshold", "多人归组人数", md=4, type="number", min=0, hint="0 表示不归组", persistentHint=True),
                 _field("VTextField", "multi_actor_label", "多人归组名称", md=4),
             ),
-            _row(_button("预览命名", """
-                async () => {
-                    const fields = ['target_115_root', 'directory_template', 'directory_max_bytes', 'artwork_name_mode',
-                        'video_template', 'video_suffix_template', 'media_title_template',
-                        'unknown_actor', 'multi_actor_threshold', 'multi_actor_label', 'subtitle_yes', 'subtitle_no',
-                        'resolution_types', 'resolution_template', 'resolution_unknown'];
-                    const config = {};
-                    for (const key of Object.keys(model)) {
-                        if (fields.includes(key) || key.startsWith('category_') || key.startsWith('mosaic_')) config[key] = model[key];
-                    }
-                    try {
-                        const res = await window.MoviePilotAPI.post('plugin/JavOrganizer/naming_preview', config);
-                        const data = res.data || res;
-                        model.naming_preview_text = data.preview || data.message || '';
-                    } catch (e) { model.naming_preview_text = String(e.message || e); }
-                }
-            """)),
-            _row(_field("VTextarea", "naming_preview_text", "实际整理路径示例", md=12, rows=4, autoGrow=True, readonly=True)),
             *_section_header("字段 · 分类", "按番号类型自动归类，也可用下方正则规则覆盖。"),
             _row(*[_field("VTextField", f"category_{key}", label, md=3) for key, label in [("ltx", "LTX"), ("censored", "日本有码"), ("uncensored", "日本无码"), ("amateur", "素人")]]),
             _row(*[_field("VTextField", f"category_{key}", label, md=3) for key, label in [("fc2", "FC2"), ("domestic", "国产"), ("western", "欧美"), ("unknown", "未知")]]),
@@ -3612,6 +3642,31 @@ class JavOrganizer(_PluginBase):
             *_section_header("字段 · 分辨率", "仅检测到已勾选类型时添加分辨率字段。"),
             _row(_field("VTextField", "resolution_types", "生效的分辨率类型", md=6, hint="逗号分隔：4K,8K", persistentHint=True), _field("VTextField", "resolution_template", "分辨率字段模板", md=6, hint="例如 {{ resolution_text }}", persistentHint=True)),
             _row(_field("VTextField", "resolution_unknown", "未生效分辨率字段", md=12)),
+            {
+                "component": "VCard",
+                "props": {"variant": "outlined", "rounded": "lg", "class": "pa-4 mt-4", "onVnodeMounted": _preview_event()},
+                "content": [
+                    *_section_header("实时命名预览", "修改设置后自动刷新。以下示例使用当前表单中的值，无需先保存。"),
+                    _row(_button("刷新预览", _preview_event())),
+                    {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
+                        "show": "{{ !model.naming_preview_result }}", "text": "正在读取命名预览…"}},
+                    {"component": "VAlert", "props": {"type": "error", "variant": "tonal", "class": "mb-2",
+                        "style": "{{ ({ overflowWrap: 'anywhere', display: model.naming_preview_result?.error ? '' : 'none' }) }}",
+                        "text": "{{ model.naming_preview_result?.error || '' }}"}},
+                    *[
+                        {"component": "VAlert", "props": {"type": tone, "variant": "tonal", "density": "compact",
+                            "class": "mb-2", "style": "{{ ({ overflowWrap: 'anywhere', display: model.naming_preview_result?.examples?.["
+                            + str(index) + "] ? '' : 'none' }) }}",
+                            "title": "{{ model.naming_preview_result?.examples?.[" + str(index) + "]?.label || '' }}",
+                            "text": "{{ model.naming_preview_result?.examples?.[" + str(index) + "]?.path || '' }}"}}
+                        for index, tone in enumerate(("success", "info", "warning", "info", "info"))
+                    ],
+                    {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
+                        "style": "{{ ({ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', display: model.naming_preview_result?.examples?.[0] ? '' : 'none' }) }}",
+                        "title": "配套文件名与 NFO 标题（以第一个示例为例）",
+                        "text": "{{ (model.naming_preview_result?.examples?.[0]?.sidecars?.join('\\n') || '') + '\\nNFO 标题：' + (model.naming_preview_result?.examples?.[0]?.nfo_title || '') }}"}},
+                ],
+            },
         ]
 
         cloud115_tab_panel = [
@@ -4011,7 +4066,7 @@ class JavOrganizer(_PluginBase):
             "unknown_actor": "未知演员",
             "multi_actor_threshold": 0,
             "multi_actor_label": "多人合演",
-            "naming_preview_text": "",
+            "naming_preview_result": None,
             **{f"category_{key}": value for key, value in CATEGORY_DEFAULTS.items()},
             "category_rules": "",
             **{f"mosaic_{key}": value for key, value in MOSAIC_DEFAULTS.items()},
