@@ -43,6 +43,7 @@ from .artwork import (
     render_style_preview_bytes,
 )
 from .cloud115 import Cloud115Watcher
+from .download_status import collect_download_status
 from .ed2k import Ed2kLibrary, within
 from .file_filter import FILE_FILTER_DEFAULTS, FileFilter
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
@@ -69,7 +70,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.9"
+    plugin_version = "1.2.10"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -104,6 +105,9 @@ class JavOrganizer(_PluginBase):
         self._batch_retranslate_status: Dict[str, Any] = {"running": False}
         self._rescue_inflight: set[str] = set()
         self._rescue_fail_ts: Dict[str, float] = {}
+        self._download_status_lock = threading.Lock()
+        self._download_status_snapshot: Optional[Dict[str, Any]] = None
+        self._download_stages: Dict[str, Tuple[str, str]] = {}
         self._last_115_full_scan: float = 0.0
         self._last_115_folder_delete: float = 0.0
 
@@ -236,6 +240,13 @@ class JavOrganizer(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         return [
+            {
+                "path": "/download_status",
+                "endpoint": self.api_download_status,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "查询 qB 已完成视频的上传整理状态",
+            },
             {
                 "path": "/naming_preview",
                 "endpoint": self.api_naming_preview,
@@ -890,7 +901,10 @@ class JavOrganizer(_PluginBase):
     def _direct_transfer_local_file(self, local_file: Path) -> Dict[str, Any]:
         src_path = str(local_file)
         res_out: Dict[str, Any] = {"success": False, "reason": "unknown"}
+        parsed = None
+        started = time.monotonic()
         try:
+            self._set_download_stage(local_file, "processing", "等待或正在识别与刮削")
             with self._rescue_exec_lock:
                 if not self._matches_local_file(local_file) or not self._is_in_local_watch(src_path):
                     res_out = {"success": False, "reason": "invalid_local_file"}
@@ -945,17 +959,20 @@ class JavOrganizer(_PluginBase):
                     logger.info(
                         f"[JavOrganizer] 本地整理接管影片 ({actual_mode}): {local_file.name} -> {file_abs}"
                     )
-                    self._safe_post_process(
+                    final_path = self._safe_post_process(
                         "本地整理", parsed, local_file, target_item, dest_dir, moved_source=actual_mode == "move",
-                        verified_qb_file=verified_qb_file if actual_mode == "move" else None,
+                        verified_qb_file=verified_qb_file if actual_mode == "move" else None, prepared_meta=meta,
                     )
+                    if not final_path:
+                        res_out = {"success": False, "reason": "post_process_failed"}
+                        return res_out
                     self._reconcile_mp_transfer_history(
                         local_file, parsed, meta, target_item, dest_dir, transfer_mode=actual_mode
                     )
                     res_out = {
                         "success": True,
                         "number": parsed.number,
-                        "dest": file_abs,
+                        "dest": final_path,
                         "storage": "local",
                         "mode": actual_mode,
                     }
@@ -974,23 +991,38 @@ class JavOrganizer(_PluginBase):
                     if existing:
                         target_item = existing
                     else:
+                        self._set_download_stage(local_file, "uploading", "正在上传正片到 115")
                         logger.info(f"[JavOrganizer] 接管上传本地影片到 115: {local_file.name} -> {file_abs}")
+                        upload_start = time.monotonic()
                         uploaded = sc.upload_file(dest_dir, local_file, dest_name)
                         target_item = uploaded or sc.get_item(FileItem(storage="u115", path=file_abs))
+                        if target_item:
+                            logger.info(f"[JavOrganizer] 115 正片上传已确认 ({parsed.number}): {time.monotonic() - upload_start:.1f} 秒")
                     if not target_item:
                         logger.warning(f"[JavOrganizer] 自动接管失败 ({parsed.number}): 115 上传未返回目标文件 ({file_abs})")
                         res_out = {"success": False, "reason": "upload_failed", "dest": file_abs}
                         return res_out
 
-                self._safe_post_process("qB整理", parsed, local_file, target_item, dest_dir)
+                final_path = self._safe_post_process("qB整理", parsed, local_file, target_item, dest_dir, prepared_meta=meta)
+                if not final_path:
+                    res_out = {"success": False, "reason": "post_process_failed"}
+                    return res_out
                 self._reconcile_mp_transfer_history(local_file, parsed, meta, target_item, dest_dir)
-                res_out = {"success": True, "number": parsed.number, "dest": file_abs, "storage": "u115"}
+                logger.info(f"[JavOrganizer] qB 补扫处理耗时 ({parsed.number}): {time.monotonic() - started:.1f} 秒")
+                res_out = {"success": True, "number": parsed.number, "dest": final_path, "storage": "u115"}
                 return res_out
         except Exception as e:
             logger.error(f"[JavOrganizer] 自动接管整理异常 ({src_path}): {e}", exc_info=True)
             res_out = {"success": False, "error": str(e)}
             return res_out
         finally:
+            reason = res_out.get("reason")
+            if parsed and not res_out.get("success") and reason != "post_process_failed":
+                message = {"no_online_meta": "未匹配到在线元数据",
+                           "cannot_create_115_dir": "无法创建 115 目录",
+                           "upload_failed": "115 上传未返回目标文件"}.get(reason, "补扫整理异常，详见插件日志")
+                self._add_history("本地整理" if self._target_storage() == "local" else "qB整理",
+                                  parsed.number, "", src_path, res_out.get("dest", ""), [], "", "失败", message)
             fail_ts = getattr(self, "_rescue_fail_ts", None)
             if isinstance(fail_ts, dict):
                 if res_out.get("success"):
@@ -999,6 +1031,7 @@ class JavOrganizer(_PluginBase):
                     fail_ts[src_path] = time.time()
             with self._rescue_lock:
                 self._rescue_inflight.discard(src_path)
+                self._download_stages.pop(src_path, None)
 
     def _reconcile_mp_transfer_history(
         self,
@@ -1077,10 +1110,11 @@ class JavOrganizer(_PluginBase):
         raw_event_data: Optional[Dict[str, Any]] = None,
         moved_source: bool = False,
         verified_qb_file: Optional[tuple] = None,
-    ) -> None:
+        prepared_meta: Optional[JavMetadata] = None,
+    ) -> Optional[str]:
         with _POST_LOCK:
             try:
-                self._post_process_item(
+                return self._post_process_item(
                     entry_type=entry_type,
                     parsed=parsed,
                     source_video=source_video,
@@ -1089,6 +1123,7 @@ class JavOrganizer(_PluginBase):
                     raw_event_data=raw_event_data,
                     moved_source=moved_source,
                     verified_qb_file=verified_qb_file,
+                    prepared_meta=prepared_meta,
                 )
             except Exception as e:
                 logger.error(f"[JavOrganizer] 后处理异常 ({parsed.number}): {e}", exc_info=True)
@@ -1115,15 +1150,19 @@ class JavOrganizer(_PluginBase):
         cloud_sibling_subs: Optional[List[FileItem]] = None,
         moved_source: bool = False,
         verified_qb_file: Optional[tuple] = None,
+        prepared_meta: Optional[JavMetadata] = None,
     ) -> str:
         is_local = target_item.storage == "local"
         storagechain = None if is_local else StorageChain()
-        parsed = self._enrich_parsed_from_mteam(parsed)
+        if prepared_meta is None:
+            parsed = self._enrich_parsed_from_mteam(parsed)
         target_path = PurePosixPath(target_item.path)
         target_folder = str(target_path.parent)
         stem = target_path.stem
 
-        meta = self._scrape_and_translate(parsed) or JavMetadata(number=parsed.number, title=parsed.number)
+        if source_video and prepared_meta is not None:
+            self._set_download_stage(source_video, "processing", "正片已就位，正在整理字幕、封面和 NFO")
+        meta = prepared_meta or self._scrape_and_translate(parsed) or JavMetadata(number=parsed.number, title=parsed.number)
 
         with tempfile.TemporaryDirectory(prefix="javorg_") as tmpdir:
             tmp = Path(tmpdir)
@@ -1269,14 +1308,23 @@ class JavOrganizer(_PluginBase):
             else:
                 # 5. Upload to 115 target folder
                 if target_diritem and storagechain is not None:
+                    compact = entry_type == "qB整理" and bool(self._config.get("qb_115_compact_artwork", False))
+                    extras = {art_files[key] for key in ("fanart", "thumb") if compact and key in art_files}
+                    upload_items = [path for path in generated_files if path not in extras]
+                    if source_video and prepared_meta is not None:
+                        self._set_download_stage(source_video, "processing", f"正片已就位，正在上传 {len(upload_items)} 个配套文件")
+                    meta_upload_start = time.monotonic()
                     with _U115_LOCK:
-                        for idx, gf in enumerate(generated_files):
+                        for idx, gf in enumerate(upload_items):
                             if idx > 0:
                                 time.sleep(0.8)
                             try:
                                 storagechain.upload_file(target_diritem, gf, gf.name)
                             except Exception as ue:
                                 logger.warn(f"[JavOrganizer] 上传 {gf.name} 到 115 失败: {ue}")
+                    if entry_type == "qB整理":
+                        logger.info(f"[JavOrganizer] 115 配套文件上传结束 ({parsed.number}): "
+                                    f"{len(upload_items)} 项，{time.monotonic() - meta_upload_start:.1f} 秒")
 
                 # 6. Local /媒体库 mirror write (for OneSTRM where download_other_files=no)
                 if bool(self._config.get("mirror_local_media", True)) and target_folder.startswith("/媒体库"):
@@ -2671,6 +2719,80 @@ class JavOrganizer(_PluginBase):
     def api_scan_local(self):
         return {"success": True, "data": self.run_local_watch()}
 
+    def _set_download_stage(self, source: Path, status: str, detail: str) -> None:
+        with self._rescue_lock:
+            self._download_stages[str(source)] = (status, detail)
+
+    def api_download_status(self):
+        if not self._download_status_lock.acquire(blocking=False):
+            return {"success": False, "message": "正在查询，请稍后刷新"}
+        try:
+            with self._rescue_lock:
+                active = dict(self._download_stages)
+            result = collect_download_status(
+                self._get_qb_services(allow_fallback_all=True), self._ed2k_watch_roots(),
+                self._history_db, self._data_dir / "ed2k.db", self._file_filter, active,
+            )
+            self._download_status_snapshot = {**result, "checked_at": datetime.now().strftime("%H:%M:%S")}
+            return {"success": True, "total": result["total"]}
+        finally:
+            self._download_status_lock.release()
+
+    def _download_status_card(self) -> dict:
+        snapshot = self._download_status_snapshot
+        styles = {
+            "organized": ("已整理", "success"), "uploading": ("上传正片中", "info"),
+            "processing": ("整理中", "info"), "pending": ("待整理", "warning"),
+            "not_visible": ("本地文件不可用", "warning"), "filtered": ("已筛选", "secondary"),
+            "unrecognized": ("未识别番号", "warning"), "duplicate": ("同番号已整理", "secondary"),
+            "failed": ("整理失败", "error"),
+        }
+        content = [
+            {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-1"}, "text": "已完成视频 · 上传整理状态"},
+            {"component": "div", "props": {"class": "text-body-2 text-medium-emphasis mb-3"},
+             "text": "核对 qB 已完成且位于待整理目录的视频，以及 JavOrganizer 推送的视频。只查询，不触发整理。"},
+            {"component": "VBtn", "props": {"variant": "tonal", "color": "primary", "size": "small",
+                                          "prependIcon": "mdi-magnify", "class": "mb-3 text-none"},
+             "events": {"click": {"api": "plugin/JavOrganizer/download_status", "method": "POST"}},
+             "text": "检查已完成视频"},
+        ]
+        if snapshot is not None:
+            counts = snapshot["counts"]
+            content.append({"component": "div", "props": {"class": "text-body-2 mb-2"},
+                            "text": f'{snapshot["checked_at"]} 查询：共 {snapshot["total"]} 个，'
+                                    f'已整理 {counts.get("organized", 0)} 个'})
+            for warning in snapshot["warnings"]:
+                content.append({"component": "div", "props": {"class": "text-body-2 text-warning mb-1"}, "text": warning})
+            if not snapshot["rows"]:
+                content.append({"component": "div", "props": {"class": "text-body-2 text-medium-emphasis"},
+                                "text": "未找到符合范围的 qB 已完成视频。"})
+            elif snapshot["total"] > len(snapshot["rows"]):
+                content.append({"component": "div", "props": {"class": "text-caption text-medium-emphasis"},
+                                "text": "显示前 100 个视频，未整理项目优先。"})
+            for row in snapshot["rows"]:
+                label, color = styles[row["status"]]
+                subtitle = f'{row["detail"]} · {row["downloader"]}'
+                if row["created_at"]:
+                    subtitle += f' · {row["created_at"]}'
+                if row["ed2k"]:
+                    subtitle += " · ED2K 已收集"
+                blocks = [
+                    {"component": "div", "props": {"class": "d-flex align-center flex-wrap ga-2"},
+                     "content": [
+                         {"component": "VChip", "props": {"color": color, "size": "small", "variant": "tonal"}, "text": label},
+                         {"component": "span", "props": {"class": "text-body-2 font-weight-medium",
+                                                         "style": "overflow-wrap:anywhere"}, "text": row["name"]},
+                     ]},
+                    {"component": "div", "props": {"class": "text-caption mt-1"}, "text": subtitle},
+                ]
+                for label, key in (("源文件", "source"), ("整理目标", "dest")):
+                    if row[key]:
+                        blocks.append({"component": "div", "props": {"class": "text-caption text-medium-emphasis",
+                                                                      "style": "overflow-wrap:anywhere"},
+                                       "text": f"{label}：{row[key]}"})
+                content.append({"component": "div", "props": {"class": "border-t py-2"}, "content": blocks})
+        return {"component": "VCard", "props": {"variant": "outlined", "class": "pa-4 mb-3"}, "content": content}
+
     def api_list_115_dirs(self, path: str = "/"):
         sc = StorageChain()
         clean = "/" + path.strip().strip("/") if path.strip() != "/" else "/"
@@ -3738,6 +3860,11 @@ class JavOrganizer(_PluginBase):
                 _field("VTextField", "local_watch_interval", "本地扫描间隔(分钟)", md=4, type="number"),
                 _switch("local_watch_run_once", "保存后立即扫描一次本地目录", md=4),
             ),
+            _row(
+                _switch("qb_115_compact_artwork", "qB 上传 115 时精简配图", md=6),
+                _col({"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-2"},
+                      "text": "保留海报、NFO 和字幕；不另外上传背景图和缩略图。默认关闭。"}, md=6),
+            ),
             *_section_header("整理后自动生成 ED2K", "整理成功后读取 qB 待整理目录中的对应视频；月度 Excel 可在「查看数据」下载。"),
             _row(
                 _switch("qb_ed2k_enabled", "启用整理后 qB ED2K 收集", md=6),
@@ -4197,6 +4324,7 @@ class JavOrganizer(_PluginBase):
             "proxy": "",
             "qb_downloaders": [],
             "qb_ed2k_enabled": False,
+            "qb_115_compact_artwork": False,
             "ed2k_message": "",
             **{key: list(value) if isinstance(value, tuple) else value for key, value in FILE_FILTER_DEFAULTS.items()},
             "target_storage": "u115",
@@ -4380,6 +4508,7 @@ class JavOrganizer(_PluginBase):
                     _stat_card("批量 AI 重译", bt_text, "mdi-translate", bt_color),
                 ],
             },
+            self._download_status_card(),
             self._ed2k_page_card(),
             {
                 "component": "VRow",

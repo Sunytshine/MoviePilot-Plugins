@@ -19,15 +19,16 @@
   },
   "JavOrganizer": {
     "name": "JavOrganizer",
-    "description": "115 与本地自动入库，支持文件筛选、命名预览、备用刮削和在查看数据中下载 qB ED2K 月报。",
+    "description": "115 与本地自动入库，支持查询 qB 已完成视频的整理状态、文件筛选、命名预览、备用刮削和 ED2K 月报。",
     "labels": "115,qB,整理,刮削,ED2K",
-    "version": "1.2.9",
+    "version": "1.2.10",
     "icon": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png",
     "author": "wei9527633 / Sunytshine",
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/README.md",
     "level": 1,
     "system_version": ">=3.2.6,<4",
     "history": {
+      "v1.2.10": "查看数据可查询 qB 已完成视频的上传、整理和 ED2K 记录，区分目录不可见、筛选与失败；qB 补扫复用刮削结果，增加 115 分阶段耗时日志和可选精简配图。",
       "v1.2.9": "新增文件筛选；ED2K 月报移到查看数据；移除手动查询 qB 空间入口，优化设置布局；同步分集识别、AI 译文校验与 115 整理改进。",
       "v1.2.8": "命名与分类改为实时预览，显示整理路径与配套文件名；补充安装与配置文档。",
       "v1.2.7": "移除覆盖媒体库目录的旧特征分流规则；文件名后缀统一使用命名模板，留空不追加。",

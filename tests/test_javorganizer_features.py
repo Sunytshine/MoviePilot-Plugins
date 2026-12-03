@@ -43,6 +43,62 @@ parser = importlib.import_module("javorganizer.parser")
 mteam = importlib.import_module("javorganizer.mteam")
 file_filter = importlib.import_module("javorganizer.file_filter")
 cloud115 = importlib.import_module("javorganizer.cloud115")
+download_status = importlib.import_module("javorganizer.download_status")
+
+
+class DownloadStatusTests(unittest.TestCase):
+    def test_reports_exact_file_history_ed2k_and_active_stage(self):
+        import sqlite3
+        from contextlib import closing
+
+        with TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / "downloads"
+            root.mkdir()
+            names = ["SSPD-149-LTX.mp4", "SIVR-530-1-LTX.mp4", "SIVR-530-2-LTX.mp4",
+                     "JUR-876.mp4", "NMSL-036.mp4", "SSIS-816.mp4", "ABF-399.mp4", "clip.mp4"]
+            for name in names:
+                (root / name).write_bytes(b"data")
+            history_db = parent / "history.db"
+            with closing(sqlite3.connect(history_db)) as conn, conn:
+                conn.execute("""CREATE TABLE organize_history (id INTEGER PRIMARY KEY, entry_type TEXT, number TEXT,
+                             src_path TEXT, dest_path TEXT, status TEXT, message TEXT, created_at TEXT)""")
+                conn.executemany("INSERT INTO organize_history VALUES (NULL, 'qB整理', ?, ?, ?, ?, ?, '2026-12-03')", [
+                    ("SSPD-149", str(root / names[0]), "/library/SSPD-149.mp4", "成功", ""),
+                    ("SIVR-530", str(root / "different.mp4"), "/library/SIVR-530-CD1.mp4", "成功", ""),
+                    ("NMSL-036", str(root / names[4]), "", "失败", "无法创建 115 目录"),
+                ])
+            ed2k_db = parent / "ed2k.db"
+            ed2k.Ed2kLibrary(ed2k_db)
+            with closing(sqlite3.connect(ed2k_db)) as conn, conn:
+                conn.execute("INSERT INTO organized_qb_files VALUES (?, ?, ?, ?, ?)",
+                             ("qB", "hash", names[0], str(root / names[0]), 4))
+            qb = Mock()
+            qb.get_completed_torrents.return_value = [
+                {"hash": "hash", "save_path": str(root), "progress": 1, "tags": "JavOrganizer"},
+                {"hash": "outside", "save_path": str(parent / "container-path"), "progress": 1, "tags": "JavOrganizer"},
+                {"hash": "unrelated", "save_path": str(parent / "other"), "progress": 1},
+            ]
+            qb.get_files.side_effect = lambda h: (
+                [{"name": name, "size": 4, "progress": 0.9 if name == names[5] else 1}
+                 for name in names + ["../unsafe.mp4"]] if h == "hash" else
+                [{"name": "ABP-123.mp4", "size": 4, "progress": 1}]
+            )
+            result = download_status.collect_download_status(
+                [("qB", qb)], (root,), history_db, ed2k_db,
+                file_filter.FileFilter({"file_min_size_mb": 0, "file_name_blacklist": ["ABF-399"]}),
+                {str(root / names[3]): ("uploading", "正在上传正片到 115")},
+            )
+            rows = {row["name"]: row for row in result["rows"]}
+            self.assertEqual({name: row["status"] for name, row in rows.items()}, {
+                names[0]: "organized", names[1]: "duplicate", names[2]: "pending",
+                names[3]: "uploading", names[4]: "failed", names[6]: "filtered",
+                names[7]: "unrecognized", "ABP-123.mp4": "not_visible",
+            })
+            self.assertTrue(rows[names[0]]["ed2k"])
+            self.assertFalse(rows[names[1]]["ed2k"])
+            self.assertEqual(rows[names[4]]["detail"], "无法创建 115 目录")
+            self.assertEqual(qb.get_files.call_count, 2)
 
 
 class Response:
