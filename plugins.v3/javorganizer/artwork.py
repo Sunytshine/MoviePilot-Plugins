@@ -193,17 +193,20 @@ def download_image(url: str, proxy: Optional[str] = None, use_mp_proxy: bool = T
 
 def crop_poster_from_cover(cover: Image.Image) -> Image.Image:
     """
-    Crop a standard 2:3 vertical poster from a landscape JAV cover (right side focus,
-    matching classic MetaTube/MDC-NGi DVD jacket layout).
+    Crop a standard 2:3 vertical poster from a landscape, square, or slightly-tall JAV cover:
+    - Landscape (w/h >= 1.35): right-side focus matching classic DVD jacket layout.
+    - Square / too-wide vertical (h/w < 1.40): center crop to 2:3 so Emby won't slice off corner badges.
     """
     w, h = cover.size
-    if h >= w * 1.15:
+    if h >= w * 1.40:
         return cover.copy()
 
-    target_w = max(int(h * 0.675), min(w, int(w * 0.4725)))
-    target_w = min(target_w, w)
-    left = max(0, w - target_w)
-    return cover.crop((left, 0, w, h))
+    target_w = min(w, max(1, int(h * 0.675)))
+    if w >= h * 1.35:
+        left = max(0, w - target_w)
+    else:
+        left = max(0, (w - target_w) // 2)
+    return cover.crop((left, 0, min(w, left + target_w), h))
 
 
 def _draw_centered_text(draw: ImageDraw.ImageDraw, box: Tuple[int, int, int, int], text: str, font, fill) -> None:
@@ -504,10 +507,16 @@ def generate_artwork_files(
         thumb_img.save(thumb_path, format="JPEG", quality=95)
         saved["thumb"] = thumb_path
 
+    if poster_img is not None and cover_img is not None:
+        if poster_img.height < 350 or poster_img.width < 240 or cover_img.height >= poster_img.height * 1.25:
+            poster_img = None
+
     if poster_img is None and cover_img is not None:
         poster_img = crop_poster_from_cover(cover_img)
 
     if poster_img is not None:
+        if poster_img.height < poster_img.width * 1.40:
+            poster_img = crop_poster_from_cover(poster_img)
         if poster_img.width < 360:
             new_w = 400
             new_h = max(1, int(poster_img.height * (new_w / poster_img.width)))
@@ -526,4 +535,3 @@ def generate_artwork_files(
         saved["poster"] = poster_path
 
     return saved
-

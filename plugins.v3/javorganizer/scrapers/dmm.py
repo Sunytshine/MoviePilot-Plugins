@@ -153,6 +153,54 @@ def fetch_jav321_plot(client: HttpClient, number: str) -> str:
     return ""
 
 
+def fetch_jav321_cover(client: HttpClient, number: str) -> str:
+    """Fallback cover fetch from jav321.com when primary sources lack valid non-placeholder cover."""
+    candidates_urls: List[str] = []
+    try:
+        resp = client.session.post(
+            "https://www.jav321.com/search",
+            data={"sn": number.upper()},
+            timeout=client.timeout,
+            allow_redirects=True,
+        )
+        if resp and getattr(resp, "status_code", 0) == 200 and isinstance(getattr(resp, "text", None), str):
+            soup = BeautifulSoup(resp.text, "lxml")
+            for img in soup.select("div.panel.panel-info img.img-responsive, img.img-responsive"):
+                src = (img.get("src") or "").strip()
+                if src.startswith("//"):
+                    src = "https:" + src
+                if src.startswith("http") and src not in candidates_urls:
+                    candidates_urls.append(src)
+    except Exception:
+        pass
+
+    if not candidates_urls:
+        for cid in _cid_candidates(number)[:4]:
+            try:
+                soup = client.get_soup(f"https://www.jav321.com/video/{cid}")
+            except Exception:
+                soup = None
+            if not soup:
+                continue
+            for img in soup.select("div.panel.panel-info img.img-responsive, img.img-responsive"):
+                src = (img.get("src") or "").strip()
+                if src.startswith("//"):
+                    src = "https:" + src
+                if src.startswith("http") and src not in candidates_urls:
+                    candidates_urls.append(src)
+            if candidates_urls:
+                break
+
+    for src in candidates_urls:
+        low = src.lower()
+        if "now_printing" in low or "noimage" in low or re.search(r"(?:p[st]|_s|js)\.jpg(?:\?|$)", low):
+            continue
+        r = client.get(src)
+        if r and not is_placeholder_image_response(r):
+            return src
+    return ""
+
+
 def fetch_xcity_plot(client: HttpClient, number: str) -> str:
     """Fallback synopsis fetch from xcity.jp for Prestige (ABW/ABF) and titles lacking DMM plots."""
     q = urllib.parse.quote(number.upper())
@@ -335,4 +383,3 @@ def scrape(client: HttpClient, number: str) -> Optional[JavMetadata]:
         source_url=hit_url,
         sources_used=["dmm"],
     )
-

@@ -6,9 +6,13 @@ import ast
 import sys
 import types
 import unittest
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugins.v3" / "javorganizer"
@@ -27,6 +31,7 @@ theporndb = importlib.import_module("javorganizer.scrapers.theporndb")
 fc2_official = importlib.import_module("javorganizer.scrapers.fc2_official")
 translator = importlib.import_module("javorganizer.translator")
 engine_module = importlib.import_module("javorganizer.scrapers.engine")
+ed2k = importlib.import_module("javorganizer.ed2k")
 
 
 class Response:
@@ -73,6 +78,9 @@ class FeatureTests(unittest.TestCase):
         walk(form)
         target = next(node for node in nodes if node.get("props", {}).get("model") == "target_115_root")
         self.assertEqual(target["props"]["items"], ["/云下载"])
+        self.assertEqual(target["component"], "VCombobox")
+        self.assertEqual(target["props"]["label"], "媒体库目录")
+        self.assertFalse(defaults["qb_ed2k_enabled"])
         self.assertEqual(defaults["target_115_root"], "/云下载")
         self.assertTrue(any(node.get("text") == "读取当前 AI 模型列表" for node in nodes))
         self.assertTrue(any(node.get("props", {}).get("model") == "directory_template" for node in nodes))
@@ -101,6 +109,72 @@ class FeatureTests(unittest.TestCase):
         folder, _ = naming.build_named_paths(parsed, None, {"directory_template": "../../{{ number }}/C:\\evil"}, "/云下载")
         self.assertTrue(folder.startswith("/云下载/"))
         self.assertNotIn("..", folder)
+
+    def test_requested_template_migration_and_media_library_root(self):
+        pasted = naming.DEFAULT_DIRECTORY_TEMPLATE.replace(", true", "") + "\\"
+        for number, category, actors, expected in [
+            ("FC2-PPV-1234567", "fc2", ["演员"], "FC2/FC2-PPV-1234567"),
+            ("300MIUM-123", "amateur", ["演员"], "素人/300MIUM-123"),
+            ("ABC-123", "censored", ["演员"], "日本有码/演员/ABC-123"),
+            ("ABC-123", "censored", [], "日本有码/未知演员/ABC-123"),
+        ]:
+            with self.subTest(category=category, actors=actors):
+                parsed = models.ParsedFile(raw_name=number + ".mp4", number=number, category=category)
+                meta = models.JavMetadata(number=number, title="标题", actors=[models.ActorInfo(name=a) for a in actors])
+                folder, _, _ = router.build_target_paths(
+                    parsed, default_root=r"E:\Media Library", meta=meta, naming={"directory_template": pasted}
+                )
+                self.assertEqual(folder, "E:/Media Library/" + expected)
+
+    def test_ed2k_bytes_and_exact_part_boundary(self):
+        from Crypto.Hash import MD4
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "ABC-123.mp4"
+            path.write_bytes(b"abc")
+            digest, link = ed2k.ed2k_link(path, "ABC-123 中文.mp4", 3)
+            self.assertEqual(digest, "A448017AAF21D8525FC10AE87AA6729D")
+            self.assertEqual(link, "ed2k://|file|ABC-123%20%E4%B8%AD%E6%96%87.mp4|3|A448017AAF21D8525FC10AE87AA6729D|/")
+            data = b"x" * ed2k.PART_SIZE
+            path.write_bytes(data)
+            expected = MD4.new(MD4.new(data).digest() + MD4.new().digest()).hexdigest().upper()
+            self.assertEqual(ed2k.ed2k_link(path, path.name, len(data))[0], expected)
+
+    def test_ed2k_collects_completed_qb_videos_and_exports_two_columns(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            source = base / "incoming"
+            source.mkdir()
+            library = ed2k.Ed2kLibrary(base / "ed2k.db")
+            file = source / "ABC-123.mp4"
+            file.write_bytes(b"abc")
+            torrent = {"hash": "test-hash", "save_path": str(base), "content_path": str(source), "progress": 1}
+            entry = {"name": file.name, "progress": 1, "size": 4}
+            entries = [entry, {"name": "../ABD-456.mp4", "progress": 1, "size": 3}]
+            qb = types.SimpleNamespace(get_files=lambda torrent_hash: entries)
+            self.assertEqual(library.collect("qb", qb, {**torrent, "progress": .99}, (source,)), (0, []))
+            count, errors = library.collect("qb", qb, torrent, (source,))
+            self.assertEqual(count, 0)
+            self.assertTrue(errors)
+            entry["size"] = 3
+            self.assertEqual(library.collect("qb", qb, torrent, (source,)), (1, []))
+            self.assertEqual(library.collect("qb", qb, torrent, (source,)), (0, []))
+
+            second = source / "ABC-456.mp4"
+            target = base / "renamed.mp4"
+            target.write_bytes(b"moved")
+            qb.get_files = lambda torrent_hash: [{"name": second.name, "progress": 1, "size": 5}]
+            library.record_native_move("qb", qb, "after-move", "ABC-456", second, target, 5)
+            self.assertEqual(library.collect("qb", qb, {**torrent, "hash": "after-move", "content_path": str(second)}, (source,)), (0, []))
+
+            with ZipFile(BytesIO(library.export_xlsx())) as workbook:
+                sheet = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+            ns = {"x": ed2k.SHEET_NS}
+            rows = [[cell.text for cell in row.findall("x:c/x:is/x:t", ns)] for row in sheet.findall(".//x:sheetData/x:row", ns)]
+            self.assertEqual(rows[0], ["番号", "ED2K"])
+            self.assertEqual([row[0] for row in rows[1:]], ["ABC-123", "ABC-456"])
+            self.assertTrue(all(len(row) == 2 for row in rows))
+            self.assertTrue(rows[2][1].startswith("ed2k://|file|ABC-456.mp4|5|"))
 
     def test_theporndb_uses_bearer_key_and_maps_details(self):
         class Client:
@@ -182,13 +256,13 @@ class FeatureTests(unittest.TestCase):
         def scrape(source, number):
             calls.append(source)
             return None if source in ("fc2", "javdb", "javbus") else models.JavMetadata(number=number, title=source, source=source)
-        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=scrape), patch.object(engine, "_aggregate", side_effect=lambda number, category, results: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
+        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=scrape), patch.object(engine, "_aggregate", side_effect=lambda number, category, results, **kwargs: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
             result = engine.scrape(parsed)
         self.assertEqual(calls, ["fc2", "javdb", "javbus", "fc2_official", "theporndb"])
         self.assertEqual(result.title, "fc2_official,theporndb")
 
         calls.clear()
-        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=lambda source, number: calls.append(source) or models.JavMetadata(number=number, title=source)), patch.object(engine, "_aggregate", side_effect=lambda number, category, results: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
+        with patch.object(engine, "get_cached", return_value=None), patch.object(engine, "_call_source", side_effect=lambda source, number: calls.append(source) or models.JavMetadata(number=number, title=source)), patch.object(engine, "_aggregate", side_effect=lambda number, category, results, **kwargs: models.JavMetadata(number=number, title=",".join(results))), patch.object(engine, "save_cache"):
             engine.scrape(parsed)
         self.assertEqual(calls, ["fc2", "javdb", "javbus"])
 

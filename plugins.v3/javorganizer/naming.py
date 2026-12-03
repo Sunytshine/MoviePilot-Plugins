@@ -10,7 +10,14 @@ from jinja2.sandbox import SandboxedEnvironment
 from .models import JavMetadata, ParsedFile
 
 
-DEFAULT_DIRECTORY_TEMPLATE = "{{ category }}/{{ number }}"
+DEFAULT_DIRECTORY_TEMPLATE = (
+    '{%- if category in ["FC2", "素人"] -%}'
+    '{{ category }}/{{ number }}'
+    '{%- else -%}'
+    '{{ category }}/{{ actor | default("未知演员", true) }}/{{ number }}'
+    '{%- endif -%}'
+)
+_OLD_DIRECTORY_TEMPLATE = "{{category}}/{{number}}"
 DEFAULT_VIDEO_TEMPLATE = "{{ number }}"
 DEFAULT_SUFFIX_TEMPLATE = "{{ subtitle }}{{ mosaic }}{{ resolution }}"
 DEFAULT_MEDIA_TITLE_TEMPLATE = "{{ first_actor }} {{ number }} {{ title }}"
@@ -46,6 +53,26 @@ def _render(template: str, context: Dict[str, Any], fallback: str) -> str:
         return _env.from_string(fallback).render(**context).strip()
 
 
+def normalize_directory_template(template: Any) -> str:
+    value = str(template or "").strip()
+    compact = re.sub(r"\s+", "", value).rstrip("\\")
+    if not compact or compact == _OLD_DIRECTORY_TEMPLATE:
+        return DEFAULT_DIRECTORY_TEMPLATE
+    if compact in {
+        re.sub(r"\s+", "", DEFAULT_DIRECTORY_TEMPLATE),
+        re.sub(r"\s+", "", DEFAULT_DIRECTORY_TEMPLATE.replace(", true", "")),
+    }:
+        return DEFAULT_DIRECTORY_TEMPLATE
+    return value
+
+
+def validate_naming_templates(config: Dict[str, Any]) -> None:
+    _env.parse(normalize_directory_template(config.get("directory_template")))
+    for key in ("video_template", "video_suffix_template", "resolution_template", "media_title_template"):
+        if config.get(key):
+            _env.parse(str(config[key]))
+
+
 def _category(parsed: ParsedFile, config: Dict[str, Any]) -> str:
     for line in str(config.get("category_rules", "") or "").splitlines():
         if "=>" not in line or line.lstrip().startswith("#"):
@@ -66,7 +93,14 @@ def _category(parsed: ParsedFile, config: Dict[str, Any]) -> str:
 
 def naming_context(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict[str, Any]) -> Dict[str, Any]:
     number = parsed.number
-    actors = [actor.name for actor in meta.actors] if meta else []
+    actors = list(dict.fromkeys(name for actor in (meta.actors if meta else []) if (name := _safe_segment(actor.name))))
+    try:
+        threshold = max(0, int(config.get("multi_actor_threshold", 0) or 0))
+    except (TypeError, ValueError):
+        threshold = 0
+    actor_folder = ", ".join(actors) or _safe_segment(config.get("unknown_actor", ""))
+    if threshold and len(actors) > threshold:
+        actor_folder = _safe_segment(config.get("multi_actor_label") or "多人合演")
     mosaic_key = (
         "ltx" if parsed.is_ltx else "leak" if parsed.is_leak else
         "cracked" if parsed.is_cracked else "uncensored" if parsed.is_uncensored else "censored"
@@ -83,7 +117,7 @@ def naming_context(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict
     return {
         "number": number, "publish_number": number, "series_name": prefix,
         "serial_number": serial, "first_letter": prefix[:1],
-        "category": _category(parsed, config), "actor": ", ".join(actors),
+        "category": _category(parsed, config), "actor": actor_folder,
         "first_actor": actors[0] if actors else "",
         "title": meta.display_title if meta else number,
         "originaltitle": meta.original_title if meta else "",
@@ -101,7 +135,7 @@ def naming_context(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict
 
 def build_named_paths(parsed: ParsedFile, meta: Optional[JavMetadata], config: Dict[str, Any], root: str, preserve_suffix: bool = True) -> tuple[str, str]:
     context = naming_context(parsed, meta, config)
-    raw_dir = _render(str(config.get("directory_template", DEFAULT_DIRECTORY_TEMPLATE)), context, DEFAULT_DIRECTORY_TEMPLATE)
+    raw_dir = _render(normalize_directory_template(config.get("directory_template")), context, DEFAULT_DIRECTORY_TEMPLATE)
     try:
         max_bytes = max(0, min(int(config.get("directory_max_bytes", 0) or 0), 255))
     except (TypeError, ValueError):
@@ -110,7 +144,7 @@ def build_named_paths(parsed: ParsedFile, meta: Optional[JavMetadata], config: D
     parts = [part for part in parts if part and part not in (".", "..")]
     if not parts:
         parts = [parsed.number]
-    folder = "/" + "/".join([root.strip("/")] + parts)
+    folder = f"{root.rstrip('/')}/{'/'.join(parts)}"
     stem = _safe_segment(_render(str(config.get("video_template", DEFAULT_VIDEO_TEMPLATE)), context, DEFAULT_VIDEO_TEMPLATE)) or parsed.number
     if preserve_suffix:
         suffix = _safe_segment(_render(str(config.get("video_suffix_template", DEFAULT_SUFFIX_TEMPLATE)), context, DEFAULT_SUFFIX_TEMPLATE))

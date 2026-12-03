@@ -14,16 +14,18 @@ VIDEO_EXTS = {
 
 # Patterns that strongly indicate non-JAV regular TV/movies
 NON_JAV_RE = re.compile(
-    r"(?:^|[.\s_\-\[])(S\d{1,2}E\d{1,4}|Season\s*\d+|EP\d{2,4}|WEB-DL|BluRay|BDRip|REMUX|HDR10|DV\.H265|"
+    r"(?:^|[.\s_\-\[])(S\d{1,2}E\d{1,4}|Season\s*\d+|EP\d{2,4}|WEB-DL|REMUX|HDR10|DV\.H265|"
     r"HDTV|1080i|720i|FIFA|World\.?Cup|Championship|Super\.?League)(?:[.\s_\-\]]|$)",
     re.IGNORECASE,
 )
+
+BLURAY_RE = re.compile(r"(?:^|[.\s_\-\[])(BluRay|BDRip)(?:[.\s_\-\]]|$)", re.IGNORECASE)
 
 # Common noise words & domain prefixes to strip before parsing
 NOISE_RE = re.compile(
     r"(?:[a-z0-9.-]+\.(?:com|net|org|la|me|tv|cc|io|xyz|club|info)[@\-_\s]*|"
     r"hhd800\.com@|javdb\.com@|www\.98t\.la@|98t\.la@|sis001@|18p2p@|\[Thz\.la\]|\[98t\.la\]|\[44x\.me\]|"
-    r"1080p|2160p|720p|480p|x264|x265|h\.?264|h\.?265|hevc|aac|flac|restored_wm|restored|wm|uncensored_leaked)",
+    r"1080p|2160p|720p|480p|x264|x265|h\.?264|h\.?265|hevc|aac|flac|BluRay|BDRip|restored_wm|restored|wm|uncensored_leaked)",
     re.IGNORECASE,
 )
 
@@ -212,6 +214,12 @@ def extract_number(text: str) -> Optional[Tuple[str, str]]:
 
     cleaned = NOISE_RE.sub(" ", text)
 
+    if BLURAY_RE.search(text):
+        # Allow BluRay/BDRip JAV releases only when an explicit hyphenated JAV ID is present
+        m_br = re.search(r"(?:^|[^A-Z0-9])(?:\d{3,4})?([A-Z]{2,6})-\d{2,5}(?:[^0-9]|$)", cleaned, re.IGNORECASE)
+        if not m_br or m_br.group(1).upper() in FALSE_PREFIXES:
+            return None
+
     # 0. Domestic / Chinese AV (Madou, Tianmei, 91CM, Xingkong, etc.)
     m = DOMESTIC_RE.search(cleaned)
     if m:
@@ -322,4 +330,3 @@ def parse_file(file_path: str | Path, extra_context: str = "") -> Optional[Parse
         is_8k=is_8k,
         ext=ext,
     )
-

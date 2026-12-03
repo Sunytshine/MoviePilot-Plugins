@@ -15,6 +15,10 @@ from .parser import detect_crack_model
 _LTX_TOKEN_RE = re.compile(r"(?:^|[-_.\s\[\(【])LTX(?:[-_.\s\]\)】]|模型|破解|$)", re.IGNORECASE)
 
 
+class MTeamRateLimitError(RuntimeError):
+    """Raised when M-Team API rejects requests due to frequency/rate limits."""
+
+
 def is_torrent_free(item: Dict[str, Any], now: Optional[datetime] = None) -> bool:
     """Return True if torrent is FREE/_2X_FREE either directly or via active site-wide promotionRule."""
     status = item.get("status") or {}
@@ -116,6 +120,15 @@ class MTeamStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qb_cleanup_status ON qb_cleanup_queue(status, delete_after)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mteam_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
             try:
                 conn.execute("ALTER TABLE mteam_pushed ADD COLUMN crack_model TEXT DEFAULT ''")
             except sqlite3.OperationalError:
@@ -262,6 +275,19 @@ class MTeamStore:
             "deleted": deleted,
         }
 
+    def get_state(self, key: str, default: str = "") -> str:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT value FROM mteam_state WHERE key = ?", (str(key),)).fetchone()
+        return str(row[0]) if row and row[0] is not None else default
+
+    def set_state(self, key: str, value: str) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO mteam_state (key, value, updated_at) VALUES (?, ?, ?)",
+                (str(key), str(value), time.time()),
+            )
+            conn.commit()
+
 
 class MTeamClient:
     """Lightweight M-Team REST API client for adult torrent search and .torrent download."""
@@ -311,13 +337,22 @@ class MTeamClient:
                     proxies=proxies,
                     timeout=20,
                 )
+                if r.status_code == 429:
+                    raise MTeamRateLimitError("HTTP 429 Too Many Requests")
                 if r.status_code != 200:
                     continue
                 body = r.json()
-                if str(body.get("code")) != "0":
+                code_str = str(body.get("code"))
+                if code_str != "0":
+                    msg = str(body.get("message") or "")
+                    low_msg = msg.lower()
+                    if code_str == "4" or any(k in low_msg for k in ("頻繁", "频繁", "too many", "rate", "limit")):
+                        raise MTeamRateLimitError(f"code={code_str} {msg}".strip())
                     continue
                 data = body.get("data") or {}
                 return list(data.get("data") or []), int(data.get("totalPages") or 1)
+            except MTeamRateLimitError:
+                raise
             except Exception as e:
                 last_err = e
                 continue
@@ -363,4 +398,3 @@ class MTeamClient:
             except Exception:
                 continue
         return None
-

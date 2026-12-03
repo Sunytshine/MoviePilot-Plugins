@@ -13,11 +13,19 @@ from . import avbase, dmm, fc2, fc2_official, javbus, javdb, madou, mgstage, r18
 from .base import HttpClient
 from .gfriends import GfriendsResolver
 
-_LOW_RES_COVER_RE = re.compile(r"(?:p[st]|_s)\.jpg(?:\?|$)", re.IGNORECASE)
+_LOW_RES_COVER_RE = re.compile(
+    r"(?:(?:p[st]|_s|js)\.jpg|/digital/amateur/[^/]+/[^/]+(?:jp|js)\.jpg)(?:\?|$)",
+    re.IGNORECASE,
+)
 
 
 def _is_low_res_thumb(url: str) -> bool:
     return bool(url and _LOW_RES_COVER_RE.search(url))
+
+
+def _is_preferred_hd_cover(url: str) -> bool:
+    low = (url or "").lower()
+    return bool(url and not _is_low_res_thumb(url) and "jdbstatic.com" not in low and "javdb" not in low)
 
 DEFAULT_SOURCES = ["theporndb", "r18dev", "dmm", "javbus", "javdb", "avbase", "mgstage", "fc2", "madou"]
 
@@ -158,8 +166,26 @@ class ScraperEngine:
                     return meta
         return None
 
-    def _aggregate(self, number: str, category: str, results: Dict[str, JavMetadata]) -> JavMetadata:
+    def _is_verified_hd_cover(self, url: str, check_cache: Dict[str, bool]) -> bool:
+        if not _is_preferred_hd_cover(url):
+            return False
+        low = url.lower()
+        if "dmm.co" in low or "dmm.com" in low:
+            if url not in check_cache:
+                check_cache[url] = not dmm.is_placeholder_image_response(self.client.get(url))
+            return check_cache[url]
+        return True
+
+    def _aggregate(
+        self,
+        number: str,
+        category: str,
+        results: Dict[str, JavMetadata],
+        cover_check_cache: Optional[Dict[str, bool]] = None,
+    ) -> JavMetadata:
         """Per-field priority aggregation (learned from sqzw-x/amane & MDC-NGi)."""
+        if cover_check_cache is None:
+            cover_check_cache = {}
         merged = JavMetadata(number=number.upper(), category=category)
         merged.sources_used = list(results.keys())
         merged.source = merged.sources_used[0]
@@ -196,21 +222,31 @@ class ScraperEngine:
         for s in ["theporndb", "r18dev", "dmm", "mgstage", "avbase", "javbus", "madou", "fc2", "fc2_official"]:
             if s in results:
                 cu = results[s].cover_url
-                if cu and not _is_low_res_thumb(cu) and "jdbstatic.com" not in cu.lower() and "javdb" not in cu.lower():
-                    if ("dmm.co" in cu.lower() or "dmm.com" in cu.lower()) and dmm.is_placeholder_image_response(self.client.get(cu)):
+                if _is_preferred_hd_cover(cu):
+                    if not self._is_verified_hd_cover(cu, cover_check_cache):
                         rejected_covers.add(cu)
                         continue
                     merged.cover_url = cu
                     break
         if not merged.cover_url and category in ("censored", "amateur"):
-            merged.cover_url = dmm.probe_dmm_cover(self.client, number) or dmm.search_amazon_jp_cover(self.client, number)
+            merged.cover_url = (
+                dmm.probe_dmm_cover(self.client, number)
+                or dmm.search_amazon_jp_cover(self.client, number)
+                or dmm.fetch_jav321_cover(self.client, number)
+            )
         if not merged.cover_url:
             for s in ["theporndb", "r18dev", "dmm", "mgstage", "javbus", "avbase", "madou", "fc2", "fc2_official", "javdb"]:
                 if s in results and results[s].cover_url and results[s].cover_url not in rejected_covers:
                     merged.cover_url = results[s].cover_url
                     break
 
-        merged.poster_url = pick_first(["theporndb", "r18dev", "dmm", "mgstage"], "poster_url") or ""
+        merged.poster_url = ""
+        for s in ["theporndb", "fc2_official", "r18dev", "dmm", "mgstage"]:
+            if s in results:
+                pu = results[s].poster_url
+                if pu and not _is_low_res_thumb(pu):
+                    merged.poster_url = pu
+                    break
         merged.source_url = pick_first(merged.sources_used, "source_url") or ""
 
         # Rating & votes (prefer JavDB)
@@ -299,20 +335,31 @@ class ScraperEngine:
 
         sources = self._route_sources(parsed.category)
         results: Dict[str, JavMetadata] = {}
+        cover_check_cache: Dict[str, bool] = {}
         for src in sources:
             meta = self._call_source(src, parsed.number)
             if meta:
                 results[src] = meta
                 has_plot = any(r.plot for r in results.values())
-                # Amateur releases (390JAC/550ENE etc.) rarely exist on R18/DMM; stop once MGStage, AVBase, or JavDB yields title & cover
-                if parsed.category == "amateur" and ("mgstage" in results or "avbase" in results or "javdb" in results) and any(r.title and r.cover_url for r in results.values()):
+                has_hd_cover = any(self._is_verified_hd_cover(r.cover_url, cover_check_cache) for r in results.values())
+                # Amateur releases rarely exist on R18/DMM; stop once MGStage, AVBase, or JavDB yields title & verified HD cover
+                if parsed.category == "amateur" and ("mgstage" in results or "avbase" in results or "javdb" in results) and any(
+                    r.title and self._is_verified_hd_cover(r.cover_url, cover_check_cache) for r in results.values()
+                ):
                     break
-                # If we already have R18.dev + JavDB + plot, we have plenty
-                if "r18dev" in results and "javdb" in results and has_plot:
+                # Stop early once we have rich sources AND a verified unwatermarked HD cover AND plot
+                if "r18dev" in results and "javdb" in results and has_plot and has_hd_cover:
                     break
-                # Or if we have 2 rich sources with cover, actors, and plot
-                if len(results) >= 2 and any(r.cover_url for r in results.values()) and has_plot:
+                if len(results) >= 2 and has_hd_cover and has_plot:
                     break
+
+        if results and "avbase" in self.enabled_sources and "avbase" not in results and parsed.category in ("censored", "amateur", "uncensored"):
+            has_plot = any(r.plot for r in results.values())
+            has_hd_cover = any(self._is_verified_hd_cover(r.cover_url, cover_check_cache) for r in results.values())
+            if not has_hd_cover or not has_plot:
+                av_meta = self._call_source("avbase", parsed.number)
+                if av_meta:
+                    results["avbase"] = av_meta
 
         if not results:
             for src in self._fallback_sources(parsed.category):
@@ -323,7 +370,6 @@ class ScraperEngine:
         if not results:
             return None
 
-        aggregated = self._aggregate(parsed.number, parsed.category, results)
+        aggregated = self._aggregate(parsed.number, parsed.category, results, cover_check_cache=cover_check_cache)
         self.save_cache(aggregated)
         return aggregated
-
