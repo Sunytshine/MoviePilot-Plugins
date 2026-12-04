@@ -1,0 +1,98 @@
+diff --git a/src/components/filebrowser/FileList.vue b/src/components/filebrowser/FileList.vue
+index d8a0158..560e812 100644
+--- a/src/components/filebrowser/FileList.vue
++++ b/src/components/filebrowser/FileList.vue
+@@ -21,6 +21,7 @@ import { useKeepAliveRefresh, type KeepAliveRefreshContext } from '@/composables
+ import { openSharedDialog } from '@/composables/useSharedDialog'
+ import { useRangeSelection } from '@/composables/useRangeSelection'
+ import { canUseNativeMediaPlayback, isLocalPlayableMediaFile, playLocalMediaFile } from '@/utils/mediaPlayback'
++import { useUserStore } from '@/stores/user'
+ 
+ // 原生滚动条宽度随系统变化，表头与可滚动列表使用同一内容宽度。
+ const tableRef = ref<HTMLElement | null>(null)
+@@ -95,6 +96,59 @@ const createConfirm = useConfirm()
+ // 提示框
+ const $toast = useToast()
+ 
++const user = useUserStore()
++const ed2kEnabled = ref(false)
++const ed2kSubmitting = ref(false)
++const ED2K_ACTION_TITLE = '生成 eD2k 并通知'
++
++/** 插件未安装或未启用时，不为文件行添加入口。会话切换时取消旧请求。 */
++watch(
++  () => [user.superUser, user.userName, inProps.active] as const,
++  async ([admin, , active], _, onCleanup) => {
++    ed2kEnabled.value = false
++    if (!admin || !active) return
++    const controller = new AbortController()
++    onCleanup(() => controller.abort())
++    try {
++      const status = await api.get<{ enabled: boolean }>('plugin/Ed2kFileNotify/status', {
++        signal: controller.signal,
++        feedback: 'silent',
++      })
++      if (!controller.signal.aborted) ed2kEnabled.value = status?.enabled === true
++    } catch {
++      // 未安装或当前版本尚未提供该能力。
++    }
++  },
++  { immediate: true },
++)
++
++/** 菜单仅展示给管理员和本地普通文件；后端仍检查授权与路径。 */
++function canGenerateEd2k(item: FileItem) {
++  return (
++    ed2kEnabled.value &&
++    user.superUser &&
++    item.type === 'file' &&
++    !!item.path &&
++    (item.storage ?? inProps.item.storage) === 'local'
++  )
++}
++
++async function generateEd2k(item: FileItem) {
++  if (ed2kSubmitting.value || !canGenerateEd2k(item)) return
++  ed2kSubmitting.value = true
++  try {
++    await api.post(
++      'plugin/Ed2kFileNotify/generate',
++      { storage: 'local', type: 'file', path: item.path },
++      { feedback: 'all' },
++    )
++  } catch {
++    // 请求层已显示失败原因。
++  } finally {
++    ed2kSubmitting.value = false
++  }
++}
++
+ // 是否选择模式
+ const selectMode = ref(false)
+ 
+@@ -666,6 +720,12 @@ function nativeFileMenu(item: FileItem): NativeCardMenuBinding {
+         visible: item.type === 'file',
+         invoke: () => runAction('download', item),
+       }),
++      nativeCardAction('ed2k', {
++        title: ED2K_ACTION_TITLE,
++        icon: 'mdi-link-variant',
++        visible: canGenerateEd2k(item),
++        invoke: () => void generateEd2k(item),
++      }),
+     ],
+   }
+ }
+@@ -1298,6 +1358,12 @@ const nativeSortMenu = computed<NativeStandaloneMenuBinding>(() => ({
+                       :prepend-icon="menu.props.prependIcon"
+                       :base-color="menu.props.color"
+                       @click="runAction(fileMenuAction(menu.value), item)" />
++                    <VListItem
++                      v-if="canGenerateEd2k(item)"
++                      :title="ED2K_ACTION_TITLE"
++                      prepend-icon="mdi-link-variant"
++                      :disabled="ed2kSubmitting"
++                      @click="generateEd2k(item)" />
+                     <VListItem
+                       v-if="item.type === 'file'"
+                       :title="t('file.download')"
