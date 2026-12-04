@@ -23,20 +23,20 @@ environment:
 
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
-| [自定义网站自动登录](plugins.v3/customsitelogin) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [JavOrganizer 使用说明](plugins.v3/javorganizer/README.md) | v1.2.11 | 115 与本地入库、qB 完成检测、整理状态查询、文件筛选、实时命名预览、ED2K 月报 |
+| [自定义网站自动登录](plugins.v3/customsitelogin/README.md) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
+| [JavOrganizer](plugins.v3/javorganizer/README.md) | v1.2.11 | 115 与本地入库、qB 完成检测、整理状态查询、文件筛选、实时命名预览、ED2K 月报 |
+| [本地文件 eD2k 通知](plugins.v3/ed2kfilenotify/README.md) | v1.0.0 | 按需为本地文件生成 eD2k 链接，发送到选定的 MoviePilot 通知渠道 |
 
 ## 目录结构
 
 ```text
 MoviePilot-Plugins/
+├── README.md
 ├── package.v3.json
 └── plugins.v3/
-    └── customsitelogin/
-        ├── __init__.py
-        ├── pyproject.toml
-        ├── README.md
-        └── models/
+    ├── customsitelogin/
+    ├── javorganizer/
+    └── ed2kfilenotify/
 ```
 
 刷新插件市场后直接安装或升级插件，以后无需再下载 ZIP 或配置
