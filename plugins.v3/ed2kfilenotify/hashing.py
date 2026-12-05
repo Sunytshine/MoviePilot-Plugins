@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,8 +17,15 @@ VIDEO_EXTENSIONS = frozenset({
 })
 
 
-def is_video(path):
-    return Path(path).suffix.lower() in VIDEO_EXTENSIONS
+def parse_extensions(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return VIDEO_EXTENSIONS
+    parts = (part.strip().lower().removeprefix(".") for part in raw.split(","))
+    return frozenset("." + part for part in parts if re.fullmatch(r"[a-z0-9][a-z0-9_+-]{0,31}", part))
+
+
+def matches_extension(path, extensions=VIDEO_EXTENSIONS):
+    return Path(path).suffix.lower() in extensions
 
 
 def _md4():
@@ -77,7 +85,7 @@ def matching_root(path, roots):
     raise ValueError("文件不在允许读取的目录内。")
 
 
-def checked_path(raw, roots, *, directory=False):
+def checked_path(raw, roots, *, directory=False, extensions=VIDEO_EXTENSIONS):
     path = absolute_path(raw)
     matching_root(path, roots)
     resolved = path.resolve(strict=True)
@@ -86,8 +94,8 @@ def checked_path(raw, roots, *, directory=False):
     if directory:
         if not path.is_dir():
             raise ValueError("不是本地目录。")
-    elif not is_video(path) or not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("只能为普通视频文件生成 eD2k。")
+    elif not matches_extension(path, extensions) or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("只能为匹配扩展名的普通文件生成 eD2k。")
     return path
 
 
@@ -121,8 +129,8 @@ def _same_file(left, right, *, cross_view=False):
     )
 
 
-def file_link(raw, roots, cancelled=lambda: False):
-    path = checked_path(raw, roots)
+def file_link(raw, roots, cancelled=lambda: False, *, extensions=VIDEO_EXTENSIONS):
+    path = checked_path(raw, roots, extensions=extensions)
     before = path.lstat()
     with _open_regular(path) as stream:
         opened = os.fstat(stream.fileno())
@@ -130,6 +138,6 @@ def file_link(raw, roots, cancelled=lambda: False):
             raise OSError("File changed before hashing")
         digest = hash_stream(stream, opened.st_size, cancelled)
         if (not _same_file(os.fstat(stream.fileno()), opened) or
-                not _same_file(checked_path(raw, roots).lstat(), before)):
+                not _same_file(checked_path(raw, roots, extensions=extensions).lstat(), before)):
             raise OSError("File changed during hashing")
     return path.name, f"ed2k://|file|{quote(path.name, safe='')}|{opened.st_size}|{digest}|/"
