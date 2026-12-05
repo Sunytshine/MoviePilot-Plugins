@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import threading
 from base64 import b64encode
+from json import dumps
 from pathlib import Path
 from typing import Literal
 
@@ -29,6 +30,14 @@ _CHANNEL_NAMES = {
 _PAGE_SIZE = 30
 _DIRECTORY_LIMIT = 30_000
 _ROOT_FIELDS = tuple(f"local_root_{i}" for i in range(1, 9))
+_ROOT_COUNT = "local_root_count"
+_ROOT_KEYS_JS = dumps(_ROOT_FIELDS)
+# Computed in MoviePilot FormRender; existing paths stay visible even if an older
+# configuration did not save a row count, or has a blank slot between paths.
+_COUNT_JS = (
+    f"Math.max(1, Math.min({len(_ROOT_FIELDS)}, Math.floor(Number(model.{_ROOT_COUNT})) || 1), "
+    f"...{_ROOT_KEYS_JS}.map((key, i) => String(model[key] || '').trim() ? i + 1 : 0))"
+)
 _ATTACHMENT_CHANNELS = frozenset({"Telegram", "WechatClawBot", "Feishu", "Slack", "Discord"})
 
 
@@ -40,6 +49,44 @@ def _root_values(config):
                      for value in (config.get(key) for key in _ROOT_FIELDS))
     legacy = config.get("roots")
     return tuple(line.strip() for line in legacy.splitlines()[:len(_ROOT_FIELDS)]) if isinstance(legacy, str) else ()
+
+
+def _root_editor():
+    rows = []
+    for index, key in enumerate(_ROOT_FIELDS):
+        remove = (
+            f"() => {{ const count = {_COUNT_JS}; const keys = {_ROOT_KEYS_JS}; "
+            f"for (let i = {index}; i < count - 1; i++) model[keys[i]] = model[keys[i + 1]] || ''; "
+            f"model[keys[count - 1]] = ''; model.{_ROOT_COUNT} = Math.max(1, count - 1); }}"
+        )
+        rows.append({"component": "VSheet", "props": {
+            "class": "d-flex align-center ga-2 pa-2 mb-2", "border": True, "rounded": "lg",
+            **({"show": f"{_COUNT_JS} > {index}"} if index else {}),
+        }, "content": [
+            {"component": "VPathField", "props": {
+                "model": key, "storage": "local", "class": "flex-grow-1", "style": {"minWidth": 0},
+                "label": f"本地目录 {index + 1}", "placeholder": "/downloads" if index == 0 else "/mpdownloads",
+                "appendInnerIcon": "mdi-folder-open-outline", "hideDetails": True,
+            }},
+            {"component": "VBtn", "props": {
+                "type": "button", "variant": "tonal", "color": "error", "size": "small",
+                "icon": "mdi-trash-can-outline", "title": f"删除本地目录 {index + 1}",
+                "aria-label": f"删除本地目录 {index + 1}", "onClick": remove,
+                **({"disabled": "{{ " + f"{_COUNT_JS} === 1 && !String(model.{key} || '').trim()" + " }}"}
+                   if index == 0 else {}),
+            }},
+        ]})
+    return {"component": "div", "content": [
+        {"component": "h4", "text": "允许读取的本地目录"},
+        {"component": "p", "props": {"class": "text-caption mt-1 mb-2"},
+         "text": "可手填容器内的绝对路径，或点击输入框选择本地目录。最多 8 个，保存后生效。"},
+        *rows,
+        {"component": "VBtn", "props": {
+            "type": "button", "variant": "tonal", "color": "info", "size": "small", "prependIcon": "mdi-plus",
+            "disabled": "{{ " + f"{_COUNT_JS} >= {len(_ROOT_FIELDS)}" + " }}",
+            "onClick": f"() => {{ model.{_ROOT_COUNT} = Math.min({len(_ROOT_FIELDS)}, {_COUNT_JS} + 1); }}",
+        }, "text": "添加目录"},
+    ]}
 
 
 def _readable_directory(raw):
@@ -99,7 +146,7 @@ class Ed2kFileNotify(_PluginBase):
     plugin_name = "本地文件 eD2k 通知"
     plugin_desc = "为单个视频或当前目录批量生成 eD2k，支持 Excel 导出及通知附件。"
     plugin_icon = "mdi-link-variant"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "ed2kfilenotify_"
@@ -178,29 +225,9 @@ class Ed2kFileNotify(_PluginBase):
         ]
         if self._selected and self._selected not in channels:
             items.append({"title": self._selected + "（已停用或已删除）", "value": self._selected})
-        fields = []
-        for index, key in enumerate(_ROOT_FIELDS):
-            layout = {"cols": 12, "md": 6}
-            if index >= 2:
-                # Reveal additional slots progressively, including any saved
-                # later slots even if there is a gap in the configuration.
-                layout["show"] = " || ".join(_ROOT_FIELDS[index - 1:])
-            fields.append({"component": "VCol", "props": layout, "content": [
-                {"component": "VPathField", "props": {
-                    "model": key, "storage": "local",
-                    "label": f"本地目录 {index + 1}",
-                    "placeholder": "/downloads" if index == 0 else "/mpdownloads" if index == 1 else "/media/videos",
-                }},
-            ]})
-        folder_controls = [
-            {"component": "h4", "text": "允许读取的本地目录"},
-            {"component": "p", "props": {"class": "text-caption mt-1"},
-             "text": "可手填容器内的绝对路径，或点击输入框从 MoviePilot 本地目录树选择。每格一个，最多 8 个，保存后生效。"},
-            {"component": "VRow", "props": {"dense": True}, "content": fields},
-        ]
         controls = [
             {"component": "VSwitch", "props": {"model": "enabled", "label": "启用 eD2k 通知"}},
-            {"component": "div", "content": folder_controls},
+            _root_editor(),
             {"component": "VSelect", "props": {
                 "model": "notification", "label": "通知渠道", "items": items, "clearable": True,
                 "hint": "所选渠道须启用「插件」通知。批量 Excel 可在查看数据中下载；支持附件的渠道还可直接接收。",
@@ -209,7 +236,7 @@ class Ed2kFileNotify(_PluginBase):
         ]
         with self._state_lock:
             configured = self._root_config
-        defaults = {"enabled": False, "notification": "", **dict.fromkeys(_ROOT_FIELDS, "")}
+        defaults = {"enabled": False, "notification": "", _ROOT_COUNT: 1, **dict.fromkeys(_ROOT_FIELDS, "")}
         defaults.update(zip(_ROOT_FIELDS, configured))  # Prefill fields for legacy multiline settings.
         return [{"component": "VForm", "content": [
             {"component": "VRow", "content": [
