@@ -361,6 +361,18 @@ class Ed2kLibrary:
             raise ValueError("请选择有效的月份（YYYY-MM）")
         return f"javorganizer-ed2k-{month}.xlsx"
 
+    @staticmethod
+    def saved_report_months(folder: Path) -> set[str]:
+        prefix, suffix = "javorganizer-ed2k-", ".xlsx"
+        try:
+            return {
+                month for file in folder.glob(f"{prefix}*{suffix}")
+                if not file.is_symlink() and file.is_file()
+                and ((month := file.name[len(prefix):-len(suffix)]) == "legacy" or MONTH_RE.fullmatch(month))
+            }
+        except OSError:
+            return set()
+
     def report_months(self) -> list[str]:
         with self._connect() as conn:
             months = [row[0] for row in conn.execute("SELECT DISTINCT month FROM monthly_links ORDER BY month DESC")

@@ -260,12 +260,25 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(storage.delete.called)
 
     def test_ed2k_data_page_download_binds_grant_to_one_month_and_expiry(self):
+        from html import escape
+        from html.parser import HTMLParser
+
+        class ReportForm(HTMLParser):
+            def __init__(self, markup):
+                super().__init__()
+                self.tags = {}
+                self.feed(markup)
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.setdefault(tag, []).append(dict(attrs))
+
         tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))
         original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "JavOrganizer")
         names = {"_ed2k_page_signature", "api_ed2k_page_download", "_ed2k_page_card", "api_ed2k_export"}
         original.bases = []
         original.body = [node for node in original.body if getattr(node, "name", "") in names]
-        scope = {"hashlib": hashlib, "hmac": hmac, "time": time, "quote": quote, "Ed2kLibrary": ed2k.Ed2kLibrary,
+        scope = {"hashlib": hashlib, "hmac": hmac, "time": time, "quote": quote, "html_escape": escape,
+                 "Ed2kLibrary": ed2k.Ed2kLibrary,
                  "Response": lambda content, **kwargs: types.SimpleNamespace(content=content, **kwargs)}
         exec(compile(ast.Module(body=[original], type_ignores=[]), str(PLUGIN / "__init__.py"), "exec"), scope)
         plugin = scope["JavOrganizer"]()
@@ -273,22 +286,36 @@ class FeatureTests(unittest.TestCase):
         plugin._ed2k_download_secret = b"fixture-secret"
         with TemporaryDirectory() as tmp:
             plugin._data_dir = Path(tmp)
+            plugin._ed2k = None
+            empty = ReportForm(plugin._ed2k_page_card()["content"][2]["html"])
+            self.assertIn("disabled", empty.tags["select"][0])
+            self.assertIn("disabled", empty.tags["button"][0])
             plugin._ed2k = ed2k.Ed2kLibrary(plugin._data_dir / "ed2k.db")
             plugin._ed2k.report_months = lambda: ["2026-12", "2026-11", "legacy"]
+            library = plugin._ed2k
+            library.save_report("2026-10")
+            saved = plugin._data_dir / "ed2k" / library.report_name("2026-10")
+            (saved.parent / "javorganizer-ed2k-2026-13.xlsx").write_bytes(b"not a valid month")
             card = plugin._ed2k_page_card()
-            buttons = card["content"][2]["content"][1]["content"]
-            self.assertEqual([x["text"] for x in buttons], ["2026-11", "旧版记录（无月份）"])
-            link = urlsplit(buttons[0]["props"]["href"])
-            self.assertEqual(link.path, "/api/v1/plugin/JavOrganizer/ed2k_page_download.xlsx")
-            params = parse_qs(link.query)
-            month, expires, sig = params["month"][0], int(params["expires"][0]), params["signature"][0]
-            response = plugin.api_ed2k_page_download(month, expires, sig)
+            form = ReportForm(card["content"][2]["html"])
+            self.assertEqual(form.tags["form"][0]["action"], "/api/v1/plugin/JavOrganizer/ed2k_page_download.xlsx")
+            self.assertEqual(form.tags["select"][0]["name"], "report")
+            expires = int(form.tags["input"][0]["value"])
+            reports = {entry["value"].split(".")[0]: entry["value"] for entry in form.tags["option"]}
+            self.assertEqual(list(reports), ["2026-11", "2026-10", "legacy"])
+            response = plugin.api_ed2k_page_download(expires=expires, report=reports["2026-11"])
             self.assertIn("javorganizer-ed2k-2026-11.xlsx", response.headers["Content-Disposition"])
             self.assertTrue(response.content.startswith(b"PK"))
-            self.assertEqual(plugin.api_ed2k_page_download("2026-12", expires, sig).status_code, 403)
-            self.assertEqual(plugin.api_ed2k_page_download(month, expires, "あ" * 64).status_code, 403)
+            with patch.object(library, "export_xlsx", side_effect=AssertionError("archive should be served directly")):
+                response = plugin.api_ed2k_page_download(expires=expires, report=reports["2026-10"])
+            self.assertEqual(response.content, saved.read_bytes())
+            self.assertIn("javorganizer-ed2k-2026-10.xlsx", response.headers["Content-Disposition"])
+            current = parse_qs(urlsplit(card["content"][1]["props"]["href"]).query)
+            self.assertEqual(current["month"], ["2026-12"])
+            self.assertEqual(plugin.api_ed2k_page_download("2026-12", expires, reports["2026-11"].split(".")[1]).status_code, 403)
+            self.assertEqual(plugin.api_ed2k_page_download("2026-11", expires, "あ" * 64).status_code, 403)
             with patch.object(time, "time", return_value=expires + 1):
-                self.assertEqual(plugin.api_ed2k_page_download(month, expires, sig).status_code, 403)
+                self.assertEqual(plugin.api_ed2k_page_download(expires=expires, report=reports["2026-11"]).status_code, 403)
 
     def test_115_same_folder_rename_will_not_touch_existing_destination(self):
         tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))

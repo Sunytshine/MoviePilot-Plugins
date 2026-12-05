@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime
+from html import escape as html_escape
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -70,7 +71,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.11"
+    plugin_version = "1.2.12"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -2520,11 +2521,22 @@ class JavOrganizer(_PluginBase):
             filename = Ed2kLibrary.report_name(month)
         except ValueError as exc:
             return Response(content=str(exc), status_code=400, media_type="text/plain")
-        self._data_dir.mkdir(parents=True, exist_ok=True)
         path = self._data_dir / "ed2k.db"
-        library = self._ed2k or Ed2kLibrary(path)
+        archive = self._data_dir / "ed2k" / filename
+        content = None
+        if month != self._ed2k_month() or not path.is_file():
+            try:
+                if not archive.is_symlink():
+                    content = archive.read_bytes()
+            except OSError as exc:
+                if not isinstance(exc, (FileNotFoundError, IsADirectoryError)):
+                    logger.warning(f"[JavOrganizer] 无法读取已保存的 ED2K 报表 {filename}: {exc}")
+        if content is None:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            library = self._ed2k or Ed2kLibrary(path)
+            content = library.export_xlsx(month)
         return Response(
-            content=library.export_xlsx(month),
+            content=content,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
         )
@@ -2532,8 +2544,12 @@ class JavOrganizer(_PluginBase):
     def _ed2k_page_signature(self, month: str, expires: int) -> str:
         return hmac.new(self._ed2k_download_secret, f"ed2k-xlsx:{month}:{expires}".encode(), hashlib.sha256).hexdigest()
 
-    def api_ed2k_page_download(self, month: str, expires: int, signature: str):
+    def api_ed2k_page_download(self, month: str = "", expires: int = 0, signature: str = "", report: str = ""):
         now = int(time.time())
+        if report:
+            if month or signature or report.count(".") != 1:
+                return Response("无效的历史报表选项", status_code=400, media_type="text/plain")
+            month, signature = report.split(".", 1)
         try:
             Ed2kLibrary.report_name(month)
         except ValueError:
@@ -2547,30 +2563,47 @@ class JavOrganizer(_PluginBase):
     def _ed2k_page_card(self) -> dict:
         current = self._ed2k_month()
         path = self._data_dir / "ed2k.db"
+        months = Ed2kLibrary.saved_report_months(self._data_dir / "ed2k")
         try:
             library = self._ed2k or (Ed2kLibrary(path) if path.is_file() else None)
-            history = [month for month in (library.report_months() if library else []) if month != current]
+            if library:
+                months.update(library.report_months())
         except sqlite3.Error as exc:
             logger.warning(f"[JavOrganizer] 读取 ED2K 历史月份失败: {exc}")
-            history = []
+        history = sorted(months - {current, "legacy"}, reverse=True)
+        if "legacy" in months:
+            history.append("legacy")
         expires = int(time.time()) + 600
         plugin_id = quote(self.__class__.__name__, safe="")
+        endpoint = f"/api/v1/plugin/{plugin_id}/ed2k_page_download.xlsx"
 
         def button(month: str, label: str, variant: str) -> dict:
             signature = self._ed2k_page_signature(month, expires)
-            href = f"/api/v1/plugin/{plugin_id}/ed2k_page_download.xlsx?month={month}&expires={expires}&signature={signature}"
+            href = f"{endpoint}?month={month}&expires={expires}&signature={signature}"
             return {"component": "VBtn", "props": {"href": href, "variant": variant, "color": "primary", "rel": "noreferrer",
                          "size": "small", "prependIcon": "mdi-download", "class": "text-none"}, "text": label}
 
+        options = "".join(
+            f'<option value="{html_escape(month)}.{self._ed2k_page_signature(month, expires)}">'
+            f'{html_escape("旧版记录（无月份）" if month == "legacy" else month)}</option>'
+            for month in history
+        ) or '<option value="">暂无历史报表</option>'
+        disabled = "" if history else " disabled"
+        selector = (
+            f'<form action="{html_escape(endpoint)}" method="get" class="d-flex flex-wrap align-center ga-2">'
+            f'<input type="hidden" name="expires" value="{expires}">'
+            '<label class="text-body-2 d-flex flex-wrap align-center ga-2">'
+            '历史报表'
+            f'<select name="report" class="rounded border px-3 py-2" style="color-scheme:light dark;min-width:10rem;'
+            f'background-color:rgb(var(--v-theme-surface));color:rgb(var(--v-theme-on-surface))"{disabled}>'
+            f'{options}</select></label>'
+            f'<button type="submit" class="v-btn v-btn--size-small v-btn--variant-outlined text-primary text-none"{disabled}>'
+            '下载所选 Excel</button></form>'
+        )
         return {"component": "VCard", "props": {"variant": "outlined", "class": "pa-4 mb-3"}, "content": [
             {"component": "div", "props": {"class": "text-subtitle-2 mb-2"}, "text": "ED2K 月度报表"},
             button(current, f"下载月度 ED2K Excel（{current}）", "tonal"),
-            *([{"component": "details", "props": {"class": "mt-3"}, "content": [
-                {"component": "summary", "props": {"class": "text-body-2"}, "text": "选择历史月份"},
-                {"component": "div", "props": {"class": "d-flex flex-wrap ga-2 mt-2"}, "content": [
-                    button(month, "旧版记录（无月份）" if month == "legacy" else month, "outlined") for month in history
-                ]},
-            ]}] if history else []),
+            {"component": "div", "props": {"class": "mt-3"}, "html": selector},
         ]}
 
     def api_naming_preview(self, config: dict):
