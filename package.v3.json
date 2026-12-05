@@ -41,14 +41,15 @@
   },
   "Ed2kFileNotify": {
     "name": "本地文件 eD2k 通知",
-    "description": "按需为 MoviePilot 可见的本地文件生成 eD2k，发送到选定的 MoviePilot 通知渠道。",
+    "description": "按需为多个本地目录中的视频生成 eD2k，发送到选定的 MoviePilot 通知渠道。",
     "labels": "文件管理,通知,eD2k",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "mdi-link-variant",
     "author": "Sunytshine",
     "level": 1,
     "system_version": ">=3.2.6,<4",
     "history": {
+      "v1.1.0": "仅处理视频文件；支持手填或从 MoviePilot 选择多个本地目录，并检测 /mpdownloads 和 /downloads。",
       "v1.0.0": "新增按需选择本地文件、后台计算 eD2k 和指定名称的通知渠道。"
     },
     "plugin_readme": "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/ed2kfilenotify/README.md"

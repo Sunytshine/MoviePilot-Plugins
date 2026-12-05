@@ -9,6 +9,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 PART_SIZE = 9_728_000
+VIDEO_EXTENSIONS = frozenset({
+    ".3g2", ".3gp", ".asf", ".avi", ".divx", ".f4v", ".flv", ".m2t", ".m2ts",
+    ".m4v", ".mkv", ".mov", ".mp4", ".mpe", ".mpeg", ".mpg", ".mts", ".ogv",
+    ".rm", ".rmvb", ".tp", ".trp", ".ts", ".vob", ".webm", ".wmv",
+})
+
+
+def is_video(path):
+    return Path(path).suffix.lower() in VIDEO_EXTENSIONS
 
 
 def _md4():
@@ -77,8 +86,8 @@ def checked_path(raw, roots, *, directory=False):
     if directory:
         if not path.is_dir():
             raise ValueError("不是本地目录。")
-    elif not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("只能为普通文件生成 eD2k。")
+    elif not is_video(path) or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("只能为普通视频文件生成 eD2k。")
     return path
 
 
