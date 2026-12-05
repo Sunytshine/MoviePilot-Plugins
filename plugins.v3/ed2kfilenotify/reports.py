@@ -65,16 +65,37 @@ def validate_report(data_path, filename):
     _report_path(data_path, filename)
 
 
+def remove_report(data_path, filename):
+    _report_path(data_path, filename).unlink()
+
+
 def read_report(data_path, filename):
     with _open_regular(_report_path(data_path, filename)) as stream:
         return stream.read()
 
 
+def report_stamp(data_path, filename):
+    info = _report_path(data_path, filename).stat()
+    return f"{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def available_name(data_path, started, reserved=()):
+    directory = _directory(data_path, create=True)
+    stem = started.strftime("ed2k-%Y-%m-%d_%H-%M-%S")
+    candidate, number = f"{stem}.xlsx", 1
+    while candidate in reserved or (directory / candidate).exists() or (directory / candidate).is_symlink():
+        number += 1
+        candidate = f"{stem}-{number}.xlsx"
+    return candidate
+
+
 class Report:
-    def __init__(self, data_path, started):
+    def __init__(self, data_path, started, *, filename=None):
+        if filename is not None and not _REPORT_NAME.fullmatch(filename):
+            raise ValueError("Invalid report name")
         self.directory = _directory(data_path, create=True)
-        self.stem = started.strftime("ed2k-%Y-%m-%d_%H-%M-%S")
-        self.path = None
+        self.filename = filename or available_name(data_path, started)
+        self.path = self.directory / self.filename
         self.rows = []
         with ZipFile(_TEMPLATE) as template:
             sheet = ET.fromstring(template.read(_SHEET))
@@ -89,14 +110,27 @@ class Report:
         self.prefix, self.suffix = ET.tostring(sheet, encoding="utf-8", xml_declaration=True).split(b"<!--ed2kRows-->")
 
     def append(self, filename, link):
-        """Save after every row. A failed write leaves the previous XLSX intact."""
-        index = len(self.rows) + 6
+        self.add_rows([(filename, link)])
+        try:
+            self.write()
+        except Exception:
+            self.rows.pop()
+            raise
+
+    def add_rows(self, rows):
+        for filename, link in rows:
+            self.rows.append(self._fragment(len(self.rows) + 6, filename, link))
+
+    def _fragment(self, index, filename, link):
         row = ET.Element("row", r=str(index), customHeight="1", ht=str(_row_height(filename, link)))
         for column, style, value in zip("BC", self.styles, (filename, link)):
             cell = ET.SubElement(row, "c", r=f"{column}{index}", s=style, t="inlineStr")
             node = ET.SubElement(ET.SubElement(cell, "is"), "t", {_SPACE: "preserve"})
             node.text = _EXCEL_ESCAPE.sub("_x005F_", _INVALID_XML.sub("\ufffd", value))
-        fragment = ET.tostring(row, encoding="utf-8")
+        return ET.tostring(row, encoding="utf-8")
+
+    def write(self):
+        """Publish one complete XLSX snapshot without truncating the previous one."""
         temporary = None
         try:
             with NamedTemporaryFile(dir=self.directory, prefix=".ed2k-", suffix=".tmp", delete=False) as stream:
@@ -104,18 +138,10 @@ class Report:
                 with ZipFile(stream, "w", ZIP_DEFLATED, compresslevel=1) as workbook:
                     for name, data in self.parts.items():
                         workbook.writestr(name, data)
-                    workbook.writestr(_SHEET, b"".join([self.prefix, *self.rows, fragment, self.suffix]))
-            if self.path is None:
-                candidate = self.directory / f"{self.stem}.xlsx"
-                index = 1
-                while candidate.exists() or candidate.is_symlink():
-                    index += 1
-                    candidate = self.directory / f"{self.stem}-{index}.xlsx"
-            else:
-                candidate = self.path
-            os.replace(temporary, candidate)
-            self.path = candidate
-            self.rows.append(fragment)
+                    workbook.writestr(_SHEET, b"".join([self.prefix, *self.rows, self.suffix]))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

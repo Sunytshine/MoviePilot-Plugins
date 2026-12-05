@@ -123,6 +123,14 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def file_stamp(raw, roots, *, extensions=VIDEO_EXTENSIONS):
+    path = checked_path(raw, roots, extensions=extensions)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Not a regular file")
+    return ":".join(map(str, (*_identity(info), info.st_ctime_ns)))
+
+
 def _same_file(left, right, *, cross_view=False):
     return _identity(left) == _identity(right) and (
         (cross_view and os.name == "nt") or left.st_ctime_ns == right.st_ctime_ns
