@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .reports import available_name, report_stamp
+from .reports import available_name, validate_report
 
 
 @contextmanager
@@ -42,6 +42,17 @@ def open_jobs(data_path, *, create=False):
                 );
                 CREATE INDEX IF NOT EXISTS saved_file ON items(path, stamp) WHERE status = 'written';
             """)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'").fetchone():
+            # v1.3.1 also stored device/inode/ctime. Dedup now intentionally
+            # uses only full path + size + mtime, so retain the useful fields.
+            for row in db.execute(
+                "SELECT job, number, stamp FROM items WHERE stamp GLOB '*:*:*:*:*'"
+            ):
+                parts = row["stamp"].split(":")
+                if len(parts) == 5 and all(part.isdigit() for part in parts):
+                    db.execute("UPDATE items SET stamp = ? WHERE job = ? AND number = ?",
+                               (f"{parts[2]}:{parts[3]}", row["job"], row["number"]))
+            db.commit()
         yield db
 
 
@@ -96,7 +107,8 @@ def record(db, job, number, status, *, stamp=None, link=None, prior_report=None)
 
 def mark_published(db, job, number, stamp):
     with db:
-        db.execute("UPDATE jobs SET published_through = ?, report_stamp = ? WHERE id = ?", (number, stamp, job))
+        db.execute("UPDATE jobs SET published_through = MAX(published_through, ?), report_stamp = ? WHERE id = ?",
+                   (number, stamp, job))
 
 
 def finish(db, job):
@@ -106,13 +118,13 @@ def finish(db, job):
 
 def existing_report(db, data_path, path, stamp):
     for row in db.execute("""
-        SELECT j.report, j.report_stamp FROM items i JOIN jobs j ON j.id = i.job
+        SELECT j.report FROM items i JOIN jobs j ON j.id = i.job
         WHERE i.path = ? AND i.stamp = ? AND i.status = 'written' AND i.number <= j.published_through
         ORDER BY j.id DESC
     """, (str(path), stamp)):
         try:
-            if report_stamp(data_path, row["report"]) == row["report_stamp"]:
-                return row["report"]
+            validate_report(data_path, row["report"])
+            return row["report"]
         except (OSError, ValueError, RuntimeError):
             continue
     return None

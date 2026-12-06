@@ -42,7 +42,7 @@ def _digest(data):
     return digest.digest()
 
 
-def hash_stream(stream, size, cancelled=lambda: False):
+def hash_stream(stream, size, cancelled=lambda: False, progress=lambda _: None):
     """Read fixed parts; an exact part multiple includes the empty final part."""
     remaining = size
     result = _md4()
@@ -51,6 +51,7 @@ def hash_stream(stream, size, cancelled=lambda: False):
         if len(data) != size:
             raise OSError("Incomplete file read")
         result.update(data)
+        progress(size)
     else:
         while remaining >= PART_SIZE:
             if cancelled():
@@ -60,10 +61,12 @@ def hash_stream(stream, size, cancelled=lambda: False):
                 raise OSError("Incomplete file read")
             result.update(_digest(chunk))
             remaining -= PART_SIZE
+            progress(size - remaining)
         tail = stream.read(remaining)
         if len(tail) != remaining:
             raise OSError("Incomplete file read")
         result.update(_digest(tail))
+        progress(size)
     if cancelled():
         raise InterruptedError("Cancelled")
     return result.hexdigest()
@@ -85,9 +88,10 @@ def matching_root(path, roots):
     raise ValueError("文件不在允许读取的目录内。")
 
 
-def checked_path(raw, roots, *, directory=False, extensions=VIDEO_EXTENSIONS):
+def checked_path(raw, roots=None, *, directory=False, extensions=VIDEO_EXTENSIONS):
     path = absolute_path(raw)
-    matching_root(path, roots)
+    if roots:
+        matching_root(path, roots)
     resolved = path.resolve(strict=True)
     if resolved != path or path.is_symlink():
         raise ValueError("不支持符号链接或跳转目录。")
@@ -123,12 +127,12 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def file_stamp(raw, roots, *, extensions=VIDEO_EXTENSIONS):
+def file_stamp(raw, roots=None, *, extensions=VIDEO_EXTENSIONS):
     path = checked_path(raw, roots, extensions=extensions)
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise OSError("Not a regular file")
-    return ":".join(map(str, (*_identity(info), info.st_ctime_ns)))
+    return f"{info.st_size}:{info.st_mtime_ns}"
 
 
 def _same_file(left, right, *, cross_view=False):
@@ -137,14 +141,14 @@ def _same_file(left, right, *, cross_view=False):
     )
 
 
-def file_link(raw, roots, cancelled=lambda: False, *, extensions=VIDEO_EXTENSIONS):
+def file_link(raw, roots=None, cancelled=lambda: False, progress=lambda _: None, *, extensions=VIDEO_EXTENSIONS):
     path = checked_path(raw, roots, extensions=extensions)
     before = path.lstat()
     with _open_regular(path) as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or not _same_file(opened, before, cross_view=True):
             raise OSError("File changed before hashing")
-        digest = hash_stream(stream, opened.st_size, cancelled)
+        digest = hash_stream(stream, opened.st_size, cancelled, progress)
         if (not _same_file(os.fstat(stream.fileno()), opened) or
                 not _same_file(checked_path(raw, roots, extensions=extensions).lstat(), before)):
             raise OSError("File changed during hashing")

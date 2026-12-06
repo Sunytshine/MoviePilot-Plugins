@@ -4,7 +4,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from base64 import b64encode
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from json import dumps
 from pathlib import Path
@@ -49,6 +51,83 @@ _COUNT_JS = (
     f"...{_ROOT_KEYS_JS}.map((key, i) => String(model[key] || '').trim() ? i + 1 : 0))"
 )
 _ATTACHMENT_CHANNELS = frozenset({"Telegram", "WechatClawBot", "Feishu", "Slack", "Discord"})
+_PROGRESS_INTERVAL = 20
+
+
+def _bounded_workers(value):
+    try:
+        return max(1, min(5, int(value)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _size_text(value):
+    amount = float(max(0, value))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if amount < 1024 or unit == "TB":
+            return f"{amount:.1f} {unit}" if unit != "B" else f"{int(amount)} B"
+        amount /= 1024
+
+
+def _duration_text(seconds):
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
+
+
+class _Progress:
+    """Aggregate worker byte counters; publishing is throttled to 20 seconds."""
+
+    def __init__(self, plugin, epoch, sizes, *, saved, skipped, failed):
+        self.plugin = plugin
+        self.epoch = epoch
+        self.sizes = sizes
+        self.read = dict.fromkeys(sizes, 0)
+        self.saved, self.skipped, self.failed = saved, skipped, failed
+        self.started = time.monotonic()
+        self.last = 0.0
+        self.lock = threading.Lock()
+
+    def callback(self, number):
+        def update(value):
+            with self.lock:
+                self.read[number] = min(self.sizes[number], max(0, value))
+                self._publish()
+        return update
+
+    def completed(self, *, saved=None, skipped=None, failed=None):
+        with self.lock:
+            if saved is not None:
+                self.saved = saved
+            if skipped is not None:
+                self.skipped = skipped
+            if failed is not None:
+                self.failed = failed
+            self._publish(force=True)
+
+    def _publish(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.last < _PROGRESS_INTERVAL:
+            return
+        done, total = sum(self.read.values()), sum(self.sizes.values())
+        elapsed = max(0.001, now - self.started)
+        speed = done / elapsed
+        percent = done / total * 100 if total else 100
+        eta = (total - done) / speed if speed > 0 else 0
+        text = (f"正在计算：已读取 {_size_text(done)} / {_size_text(total)}（{percent:.1f}%），"
+                f"速度 {_size_text(speed)}/s")
+        if eta > 0:
+            text += f"，预计剩余 {_duration_text(eta)}"
+        text += f"。已写入 Excel：{self.saved} 条，已跳过 {self.skipped} 条，失败 {self.failed} 条。"
+        with self.plugin._state_lock:
+            if not self.plugin._cancelled(self.epoch):
+                self.plugin._status = text
+        self.last = now
 
 
 def _root_values(config):
@@ -89,9 +168,9 @@ def _root_editor():
             }},
         ]}]})
     return {"component": "div", "content": [
-        {"component": "h4", "text": "允许读取的本地目录"},
+        {"component": "h4", "text": "文件浏览起始目录"},
         {"component": "p", "props": {"class": "text-caption mt-1 mb-2"},
-         "text": "可手填容器内的绝对路径，或点击输入框选择本地目录。最多 8 个，保存后生效。"},
+         "text": "只用于「查看数据」中的目录入口。生成 eD2k 时不再校验文件是否位于这些目录。最多 8 个。"},
         *rows,
         {"component": "VBtn", "props": {
             "type": "button", "variant": "tonal", "color": "info", "size": "small", "prependIcon": "mdi-plus",
@@ -187,9 +266,9 @@ def _task_start():
 
 class Ed2kFileNotify(_PluginBase):
     plugin_name = "本地文件 eD2k 通知"
-    plugin_desc = "为本地文件生成 eD2k，支持历史去重、断点续跑和 Excel 下载。"
+    plugin_desc = "为本地文件并行生成 eD2k，支持进度、历史去重、断点续跑和 Excel。"
     plugin_icon = "mdi-link-variant"
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_author = "Sunytshine"
     author_url = "https://github.com/Sunytshine"
     plugin_config_prefix = "ed2kfilenotify_"
@@ -204,6 +283,7 @@ class Ed2kFileNotify(_PluginBase):
         self._root_config = ()
         self._extensions = VIDEO_EXTENSIONS
         self._skip_existing = True
+        self._workers = 1
         self._selected = ""
         self._view = None
         self._report_choice = (None, 1)
@@ -218,6 +298,7 @@ class Ed2kFileNotify(_PluginBase):
             self._root_config = _root_values(config)
             self._extensions = parse_extensions(config.get("extensions"))
             self._skip_existing = config.get("skip_existing") is not False
+            self._workers = _bounded_workers(config.get("parallel_tasks"))
             self._selected = str(config.get("notification") or "")
             self._view = None
             self._report_choice = (None, 1)
@@ -287,6 +368,12 @@ class Ed2kFileNotify(_PluginBase):
                 "persistentHint": True,
             }},
             {"component": "VSelect", "props": {
+                "model": "parallel_tasks", "label": "并行任务数",
+                "items": [{"title": str(value), "value": value} for value in range(1, 6)],
+                "hint": "默认 1。如果是 CD2 挂载，不推荐超过 3；本地存储不建议超过 5。",
+                "persistentHint": True,
+            }},
+            {"component": "VSelect", "props": {
                 "model": "notification", "label": "通知渠道", "items": items, "clearable": True,
                 "hint": "所选渠道须启用「插件」通知。批量 Excel 可在查看数据中下载；支持附件的渠道还可直接接收。",
                 "persistentHint": True,
@@ -294,7 +381,8 @@ class Ed2kFileNotify(_PluginBase):
         ]
         with self._state_lock:
             configured = self._root_config
-        defaults = {"enabled": False, "notification": "", "extensions": _DEFAULT_EXTENSIONS, "skip_existing": True,
+        defaults = {"enabled": False, "notification": "", "extensions": _DEFAULT_EXTENSIONS,
+                    "skip_existing": True, "parallel_tasks": 1,
                     **dict.fromkeys(_ROOT_FIELDS, "")}
         defaults.update(zip(_ROOT_FIELDS, configured))  # Prefill fields for legacy multiline settings.
         return [{"component": "VForm", "content": [
@@ -387,43 +475,37 @@ class Ed2kFileNotify(_PluginBase):
             extensions = self._extensions
             if not matches_extension(request.path, extensions):
                 return _result(False, "文件扩展名不在插件设置的允许列表中。")
-            roots = self._roots()
             try:
-                path = checked_path(request.path, roots, extensions=extensions)
+                path = checked_path(request.path, extensions=extensions)
             except (ValueError, OSError, RuntimeError):
-                return _result(False, "只能处理允许目录内可读的普通本地文件。")
-            return self._start_job(path, roots, batch=False)
+                return _result(False, "只能处理可读的普通本地文件。")
+            return self._start_job(path, batch=False)
 
     def api_generate_batch(self, request: Directory, _=Depends(get_current_active_superuser)):
         with self._state_lock:
             if not self._enabled:
                 return _result(False, "插件尚未启用。")
-            roots = self._roots()
             try:
-                path = checked_path(request.path, roots, directory=True)
+                path = checked_path(request.path, directory=True)
             except (ValueError, OSError, RuntimeError):
-                return _result(False, "目录不可访问或不在允许范围内。")
-            return self._start_job(path, roots, batch=True)
+                return _result(False, "目录不可访问。")
+            return self._start_job(path, batch=True)
 
     def api_resume(self, request: ResumeChoice, _=Depends(get_current_active_superuser)):
         with self._state_lock:
             if not self._enabled:
                 return _result(False, "请先启用插件。")
-            roots = self._roots()
             try:
                 with jobs.open_jobs(self.get_data_path()) as db:
                     job = jobs.get_job(db, request.job_id)
                 if job is None:
                     return _result(False, "未找到可继续的任务。")
-                # After a removal, a planned single-file task can still open its
-                # report and finish with a clear unavailable-file result.
-                path = checked_path(job["path"], roots, directory=True) if job["batch"] else absolute_path(job["path"])
-                matching_root(path, roots)
+                path = checked_path(job["path"], directory=True) if job["batch"] else absolute_path(job["path"])
             except (OSError, ValueError, RuntimeError, sqlite3.Error):
-                return _result(False, "原任务位置不可访问，请检查允许目录和容器挂载。")
-            return self._start_job(path, roots, batch=bool(job["batch"]), job_id=request.job_id)
+                return _result(False, "原任务位置不可访问，请检查容器挂载。")
+            return self._start_job(path, batch=bool(job["batch"]), job_id=request.job_id)
 
-    def _start_job(self, path, roots, *, batch, job_id=None):
+    def _start_job(self, path, *, batch, job_id=None):
         if not _JOB_LOCK.acquire(blocking=False):
             return _result(False, "已有 eD2k 任务在运行，请等完成后再试。")
         message = ("正在恢复中断任务。" if job_id is not None else
@@ -435,7 +517,8 @@ class Ed2kFileNotify(_PluginBase):
             if job_id is None:
                 with jobs.open_jobs(data_path, create=True) as db:
                     job_id = jobs.create_job(db, data_path, path, batch, _task_start())
-            args = (data_path, job_id, roots, self._selected, self._epoch, self._extensions, self._skip_existing)
+            args = (data_path, job_id, self._selected, self._epoch, self._extensions,
+                    self._skip_existing, self._workers)
             threading.Thread(target=self._generate, args=args, name="ed2k-file-notify", daemon=True).start()
         except (RuntimeError, OSError, ValueError, sqlite3.Error):
             _JOB_LOCK.release()
@@ -447,11 +530,11 @@ class Ed2kFileNotify(_PluginBase):
         with self._state_lock:
             return self._epoch != epoch or not self._enabled
 
-    def _generate(self, data_path, job_id, roots, selected, epoch, extensions, skip_existing):
+    def _generate(self, data_path, job_id, selected, epoch, extensions, skip_existing, workers):
         status = "任务未能完成，可以从「任务状态」继续。"
         try:
             with jobs.open_jobs(data_path) as db:
-                status = self._run_job(db, data_path, job_id, roots, selected, epoch, extensions, skip_existing)
+                status = self._run_job(db, data_path, job_id, selected, epoch, extensions, skip_existing, workers)
         except DirectoryTooLarge:
             status = "目录条目过多，请进入更具体的子目录再批量生成。"
         except ImportError:
@@ -464,7 +547,7 @@ class Ed2kFileNotify(_PluginBase):
                     self._status = status
                 _JOB_LOCK.release()
 
-    def _run_job(self, db, data_path, job_id, roots, selected, epoch, extensions, skip_existing):
+    def _run_job(self, db, data_path, job_id, selected, epoch, extensions, skip_existing, workers):
         if self._cancelled(epoch):
             return "任务已中断。"
         job = jobs.get_job(db, job_id)
@@ -474,7 +557,7 @@ class Ed2kFileNotify(_PluginBase):
             path = absolute_path(job["path"])
             targets = [path]
             if job["batch"]:
-                directory = checked_path(str(path), roots, directory=True)
+                directory = checked_path(str(path), directory=True)
                 try:
                     targets = [directory / name for _, name in _directory_entries(
                         directory, include_dirs=False, extensions=extensions)]
@@ -502,6 +585,7 @@ class Ed2kFileNotify(_PluginBase):
                         return "任务已中断。"
                     report.write()
                     jobs.mark_published(db, job_id, through, report_stamp(data_path, report.filename))
+        pending = []
         for item in items:
             if self._cancelled(epoch):
                 return "任务已中断。"
@@ -515,36 +599,89 @@ class Ed2kFileNotify(_PluginBase):
                 failed += 1
                 continue
             number, path = item["number"], item["path"]
-            with self._state_lock:
-                self._status = f"正在处理 {number}/{len(items)}，已写入 Excel：{saved} 条，已跳过 {skipped} 条。"
-            prior, row, stamp = None, None, None
             try:
-                stamp = file_stamp(path, roots, extensions=extensions)
+                stamp = file_stamp(path, extensions=extensions)
                 prior = jobs.existing_report(db, data_path, path, stamp) if skip_existing else None
-                if prior is None:
-                    row = file_link(path, roots, cancelled=lambda: self._cancelled(epoch), extensions=extensions)
-                if stamp != file_stamp(path, roots, extensions=extensions):
-                    prior, row = None, None
             except (OSError, ValueError, RuntimeError):
-                prior, row = None, None
-            with self._state_lock:
+                jobs.record(db, job_id, number, "failed")
+                failed += 1
+                continue
+            if prior:
+                jobs.record(db, job_id, number, "skipped", prior_report=prior)
+                skipped += 1
+                last_prior = prior
+            else:
+                pending.append((number, path, stamp, int(stamp.split(":", 1)[0])))
+        tracker = _Progress(self, epoch, {number: size for number, _, _, size in pending},
+                            saved=saved, skipped=skipped, failed=failed)
+        tracker.completed()
+        abort = threading.Event()
+
+        def hash_one(target):
+            number, path, stamp, _ = target
+            try:
+                row = file_link(
+                    path, cancelled=lambda: abort.is_set() or self._cancelled(epoch),
+                    progress=tracker.callback(number), extensions=extensions,
+                )
+                if stamp != file_stamp(path, extensions=extensions):
+                    row = None
+                return number, stamp, row
+            except InterruptedError:
+                return number, stamp, "cancelled"
+            except (OSError, ValueError, RuntimeError, UnicodeError):
+                return number, stamp, None
+
+        queue = iter(pending)
+        futures = {}
+        executor = ThreadPoolExecutor(max_workers=min(workers, len(pending)) or 1,
+                                      thread_name_prefix="ed2k-hash")
+        try:
+            for target in list(pending)[:workers]:
+                futures[executor.submit(hash_one, target)] = target
+                next(queue)
+            while futures:
                 if self._cancelled(epoch):
+                    abort.set()
                     return "任务已中断。"
-                if prior:
-                    jobs.record(db, job_id, number, "skipped", prior_report=prior)
-                    skipped += 1
-                    last_prior = prior
-                elif row:
-                    jobs.record(db, job_id, number, "written", stamp=stamp, link=row[1])
-                    if report is None:
-                        report = Report(data_path, None, filename=job["report"])
-                    report.append(*row)
-                    jobs.mark_published(db, job_id, number, report_stamp(data_path, report.filename))
-                    saved += 1
-                    first = first or row
-                else:
-                    jobs.record(db, job_id, number, "failed")
-                    failed += 1
+                completed, _ = wait(futures, timeout=1, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    target = futures.pop(future)
+                    number, stamp, row = future.result()
+                    if row == "cancelled":
+                        if self._cancelled(epoch):
+                            abort.set()
+                            return "任务已中断。"
+                        row = None
+                    with self._state_lock:
+                        if self._cancelled(epoch):
+                            abort.set()
+                            return "任务已中断。"
+                        if row:
+                            jobs.record(db, job_id, number, "written", stamp=stamp, link=row[1])
+                            if report is None:
+                                report = Report(data_path, None, filename=job["report"])
+                            report.append(*row)
+                            jobs.mark_published(db, job_id, number, report_stamp(data_path, report.filename))
+                            saved += 1
+                            first = first or row
+                        else:
+                            jobs.record(db, job_id, number, "failed")
+                            failed += 1
+                    tracker.completed(saved=saved, skipped=skipped, failed=failed)
+                    try:
+                        target = next(queue)
+                    except StopIteration:
+                        continue
+                    futures[executor.submit(hash_one, target)] = target
+        except Exception:
+            abort.set()
+            raise
+        finally:
+            if abort.is_set():
+                for future in futures:
+                    future.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
         with self._state_lock:
             if self._cancelled(epoch):
                 return "任务已中断。"
