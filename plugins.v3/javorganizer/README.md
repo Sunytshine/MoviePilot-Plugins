@@ -1,4 +1,4 @@
-# JavOrganizer 1.3.1 · 安装与配置说明
+# JavOrganizer 1.3.2 · 安装与配置说明
 
 JavOrganizer 为 MoviePilot V3 提供 115 和本地影片的自动整理、元数据刮削、字幕和封面下载，以及 qBittorrent 下载完成后入库和 ED2K 月度导出。
 
