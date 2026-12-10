@@ -9,9 +9,12 @@ import re
 import secrets
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path, PurePosixPath
@@ -32,7 +35,12 @@ from app.helper.mediaserver import MediaServerHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas import FileItem, RefreshMediaItem
-from app.schemas.types import ChainEventType, EventType, MediaType
+try:
+    from app.schemas.types import ChainEventType, EventType, MediaType, NotificationType
+except Exception:  # pragma: no cover
+    from app.schemas.types import ChainEventType, EventType, MediaType  # type: ignore
+
+    NotificationType = None  # type: ignore
 
 from .artwork import (
     WATERMARK_FONTS,
@@ -43,7 +51,15 @@ from .artwork import (
     list_custom_font_files,
     render_style_preview_bytes,
 )
-from .cloud115 import Cloud115Watcher
+from .batch_offline import BatchOfflineManager
+from .cloud115 import (
+    Cloud115Watcher,
+    SYSTEM_JUNK_DIRS,
+    is_cleanable_manual_source_dir,
+    is_cleanable_watch_subfolder,
+    is_disposable_cloud_entry,
+    is_junk_ad_file,
+)
 from .download_status import collect_download_status, qb_owned_paths, scan_completed_videos, verified_size
 from .ed2k import Ed2kLibrary, within
 from .file_filter import FILE_FILTER_DEFAULTS, FileFilter
@@ -59,19 +75,31 @@ from .router import (
     normalize_library_root,
 )
 from .scrapers import ScraperEngine
-from .subtitles import SubtitleFinder
+from .subtitles import SUB_EXTS, SubtitleFinder, probe_video_duration_sec
 from .translator import DEFAULT_GEMINI_MODEL, Translator
 
-_POST_LOCK = threading.Lock()
-_U115_LOCK = threading.RLock()
+_RT = getattr(sys, "_javorganizer_runtime_locks", None)
+if not isinstance(_RT, dict):
+    _RT = {
+        "post": threading.Lock(),
+        "u115": threading.RLock(),
+        "scan_115": threading.Lock(),
+        "scan_local": threading.Lock(),
+        "ck_alert_ts": 0.0,
+    }
+    setattr(sys, "_javorganizer_runtime_locks", _RT)
+_POST_LOCK = _RT["post"]
+_U115_LOCK = _RT["u115"]
+_GLOBAL_SCAN_LOCK = _RT["scan_115"]
+_GLOBAL_LOCAL_SCAN_LOCK = _RT["scan_local"]
 _U115_DIR_CACHE: Tuple[float, List[str]] = (0.0, [])
 
 
 class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
-    plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、字幕同步、自定义目录命名、OneSTRM 与 Emby 联动。"
+    plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、自定义目录命名、115 批量离线、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.2.12"
+    plugin_version = "1.3.1"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -94,8 +122,9 @@ class JavOrganizer(_PluginBase):
         self._sub_finder: Optional[SubtitleFinder] = None
         self._watcher: Optional[Cloud115Watcher] = None
         self._mteam_store: Optional[MTeamStore] = None
-        self._scan_lock = threading.Lock()
-        self._local_scan_lock = threading.Lock()
+        self._batch_offline: Optional[BatchOfflineManager] = None
+        self._scan_lock = _GLOBAL_SCAN_LOCK
+        self._local_scan_lock = _GLOBAL_LOCAL_SCAN_LOCK
         self._mteam_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._rescue_lock = threading.Lock()
@@ -168,12 +197,19 @@ class JavOrganizer(_PluginBase):
             local_sub_dir=str(cfg.get("local_sub_dir", "") or "").strip(),
             enable_thunder=bool(cfg.get("sub_thunder", True)),
             enable_subtitlecat=bool(cfg.get("sub_subtitlecat", True)),
+            enable_opensubtitles=bool(cfg.get("sub_opensubtitles", False)),
+            opensubtitles_api_key=str(cfg.get("opensubtitles_api_key", "") or "").strip(),
+            enable_subdl=bool(cfg.get("sub_subdl", False)),
+            subdl_api_key=str(cfg.get("subdl_api_key", "") or "").strip(),
             translate_foreign_sub=bool(cfg.get("sub_translate_foreign", False)),
+            skip_online_if_subbed=bool(cfg.get("sub_skip_if_hardsub", True)),
+            enable_ffsubsync=bool(cfg.get("sub_ffsubsync", False)),
             translator=self._translator,
             proxy=proxy or None,
             use_mp_proxy=use_mp_proxy,
         )
         self._watcher = Cloud115Watcher(self._data_dir / "cloud115.db")
+        self._batch_offline = self._build_batch_offline_manager()
 
         if self._enabled:
             logger.info(
@@ -231,6 +267,56 @@ class JavOrganizer(_PluginBase):
                     },
                     daemon=True,
                 ).start()
+
+            bo_action = str(cfg.get("batch_offline_action", "none") or "none").strip().lower()
+            bo_links = str(cfg.get("batch_offline_links", "") or "").strip()
+            bo_file = str(cfg.get("batch_offline_file", "") or "").strip()
+            bo_pwd = str(cfg.get("batch_offline_zip_pwd", "") or "")
+            bo_ed2k_only = bool(cfg.get("batch_offline_ed2k_only", True))
+            bo_dedup = bool(cfg.get("batch_offline_dedup", True))
+            bo_notify = bool(cfg.get("batch_offline_notify", True))
+            bo_batch_size = max(1, min(100, int(cfg.get("batch_offline_batch_size", 85) or 85)))
+            bo_cooldown = max(10, int(cfg.get("batch_offline_cooldown", 60) or 60))
+
+            if bo_action and bo_action != "none":
+                cfg["batch_offline_action"] = "none"
+                if bo_action in ("start", "import"):
+                    cfg["batch_offline_links"] = ""
+                self._config = cfg
+                self.update_config(cfg)
+                if bo_action == "reset":
+                    self._batch_offline.reset()
+                elif bo_action == "pause":
+                    self._batch_offline.pause("用户在插件设置暂停")
+                elif bo_action in ("start", "import"):
+                    def _start_bo():
+                        try:
+                            if bo_links or bo_file:
+                                self._batch_offline.import_and_save_queue(
+                                    links_text=bo_links,
+                                    file_path=bo_file,
+                                    zip_password=bo_pwd,
+                                    ed2k_only=bo_ed2k_only,
+                                    dedup=bo_dedup,
+                                )
+                            if bo_action == "start":
+                                self._batch_offline.start(
+                                    batch_size=bo_batch_size,
+                                    cooldown=bo_cooldown,
+                                    notify=bo_notify,
+                                )
+                        except Exception as boe:
+                            logger.warning(f"[JavOrganizer] 启动 115 批量离线失败: {boe}")
+                            self._send_plugin_notify("⚠️ JavOrganizer 批量离线导入失败", str(boe))
+                    threading.Thread(target=_start_bo, daemon=True).start()
+            else:
+                cur_bo = self._batch_offline.get_status()
+                if cur_bo.get("status") == "paused_reload" and cur_bo.get("next_index", 0) < cur_bo.get("total_items", 0):
+                    self._batch_offline.start(
+                        batch_size=bo_batch_size,
+                        cooldown=bo_cooldown,
+                        notify=bo_notify,
+                    )
 
     def get_state(self) -> bool:
         return self._enabled
@@ -426,6 +512,22 @@ class JavOrganizer(_PluginBase):
                 "auth": "bear",
                 "summary": "批量用当前 AI 重译历史入库影片并同步 NFO 与 Emby",
                 "description": "使用当前配置的 AI（如 Gemini）批量重译指定时间后的入库影片（带 115 锁、断点续跑，并可选重刮缺失简介），更新 NFO 与 Emby",
+            },
+            {
+                "path": "/clean_junk",
+                "endpoint": self.api_clean_junk,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "扫描或清理指定目录中的广告垃圾文件",
+                "description": "支持 115 与本地目录深度扫描，默认 dry_run=true 仅预览，传 dry_run=false 时才执行删除",
+            },
+            {
+                "path": "/batch_offline",
+                "endpoint": self.api_batch_offline,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "115 批量离线任务管理（查询状态/导入/启动/暂停/重置）",
+                "description": "支持 action=status|start|pause|reset|import；支持 ed2k/磁力去重与分批防风控调度",
             },
         ]
 
@@ -1182,34 +1284,77 @@ class JavOrganizer(_PluginBase):
         moved_source: bool = False,
         verified_qb_file: Optional[tuple] = None,
         prepared_meta: Optional[JavMetadata] = None,
+        refresh_artwork: bool = True,
+        sync_emby: Optional[bool] = None,
+        pre_scraped_meta: Optional[JavMetadata] = None,
+        replace_existing_115_meta: bool = False,
+        src_path_override: str = "",
+        pre_sub_res: Optional[SubtitleResult] = None,
     ) -> str:
         is_local = target_item.storage == "local"
         storagechain = None if is_local else StorageChain()
-        if prepared_meta is None:
+        effective_meta = prepared_meta or pre_scraped_meta
+        if effective_meta is None:
             parsed = self._enrich_parsed_from_mteam(parsed)
         target_path = PurePosixPath(target_item.path)
         target_folder = str(target_path.parent)
         stem = target_path.stem
 
-        if source_video and prepared_meta is not None:
+        if source_video and effective_meta is not None:
             self._set_download_stage(source_video, "processing", "正片已就位，正在整理字幕、封面和 NFO")
-        meta = prepared_meta or self._scrape_and_translate(parsed) or JavMetadata(number=parsed.number, title=parsed.number)
+        meta = effective_meta or self._scrape_and_translate(parsed) or JavMetadata(number=parsed.number, title=parsed.number)
 
         with tempfile.TemporaryDirectory(prefix="javorg_") as tmpdir:
             tmp = Path(tmpdir)
             sub_res: Optional[SubtitleResult] = None
 
-            # 1. Subtitles first (domestic skips online foreign/JAV sub search)
-            if bool(self._config.get("sub_enabled", True)) and self._sub_finder and not cloud_sibling_subs:
+            sub_finder = getattr(self, "_sub_finder", None)
+            # 1. Subtitles first (domestic skips online foreign/JAV sub search; reuse prefetched subtitle if ready)
+            if pre_sub_res and pre_sub_res.local_path and Path(pre_sub_res.local_path).exists():
+                ext = pre_sub_res.ext or Path(pre_sub_res.local_path).suffix.lower() or ".srt"
+                lang = pre_sub_res.language or "chs"
+                copied_sub = tmp / f"{stem}.{lang}{ext}"
+                shutil.copy2(pre_sub_res.local_path, copied_sub)
+                sub_res = SubtitleResult(
+                    local_path=str(copied_sub),
+                    ext=ext,
+                    language=lang,
+                    source=pre_sub_res.source,
+                    translated=pre_sub_res.translated,
+                    synced=pre_sub_res.synced,
+                )
+                if sub_res.language == "chs" and bool(self._config.get("sub_auto_badge", True)):
+                    parsed.has_chinese_sub = True
+            elif bool(self._config.get("sub_enabled", True)) and sub_finder and not cloud_sibling_subs:
+                expected_duration_sec: Optional[float] = None
+                if is_local:
+                    probe_target = source_video if (source_video and source_video.exists()) else Path(target_item.path)
+                    expected_duration_sec = probe_video_duration_sec(probe_target)
+                if not expected_duration_sec and isinstance(raw_event_data, dict):
+                    raw_dur = raw_event_data.get("play_long") or raw_event_data.get("duration") or 0
+                    try:
+                        if float(raw_dur) > 60:
+                            expected_duration_sec = float(raw_dur)
+                    except Exception:
+                        pass
+                if not expected_duration_sec and getattr(meta, "runtime", 0):
+                    try:
+                        if int(meta.runtime) > 0:
+                            expected_duration_sec = float(int(meta.runtime) * 60)
+                    except Exception:
+                        pass
+
                 if parsed.category == "domestic":
                     if source_video:
                         sub_res = self._sub_finder._from_local_sibling(source_video, tmp, stem, parsed.number)
                 else:
-                    sub_res = self._sub_finder.find_and_prepare(
+                    local_video_for_sub = source_video if (source_video and source_video.exists()) else (Path(target_item.path) if is_local else None)
+                    sub_res = sub_finder.find_and_prepare(
                         parsed=parsed,
                         out_dir=tmp,
                         stem=stem,
-                        source_video=source_video,
+                        source_video=local_video_for_sub,
+                        expected_duration_sec=expected_duration_sec,
                     )
                 if sub_res and sub_res.language == "chs" and bool(self._config.get("sub_auto_badge", True)):
                     parsed.has_chinese_sub = True
@@ -1339,13 +1484,13 @@ class JavOrganizer(_PluginBase):
             else:
                 # 5. Upload to 115 target folder
                 if target_diritem and storagechain is not None:
-                    if source_video and prepared_meta is not None:
+                    if source_video and effective_meta is not None:
                         self._set_download_stage(source_video, "processing", f"正片已就位，正在上传 {len(generated_files)} 个配套文件")
                     meta_upload_start = time.monotonic()
                     with _U115_LOCK:
                         for idx, gf in enumerate(generated_files):
                             if idx > 0:
-                                time.sleep(0.8)
+                                time.sleep(0.3)
                             try:
                                 storagechain.upload_file(target_diritem, gf, gf.name)
                             except Exception as ue:
@@ -1738,11 +1883,171 @@ class JavOrganizer(_PluginBase):
             return operator.delete(item)
         finally:
             self._last_115_folder_delete = time.monotonic()
+    def _apply_sibling_sub_badge(self, parsed: ParsedFile, sibling_subs: Optional[List[Any]]) -> None:
+        """Apply Chinese subtitle flag and normalize suffix tokens when sibling subtitle files exist."""
+        if sibling_subs and bool(self._config.get("sub_auto_badge", True)) and not parsed.has_chinese_sub:
+            parsed.has_chinese_sub = True
+            if parsed.suffix_tokens:
+                if "U" in parsed.suffix_tokens:
+                    parsed.suffix_tokens = ["UC" if t == "U" else t for t in parsed.suffix_tokens]
+                elif "C" not in parsed.suffix_tokens and "UC" not in parsed.suffix_tokens:
+                    res_idx = next((i for i, t in enumerate(parsed.suffix_tokens) if t in ("4K", "8K")), len(parsed.suffix_tokens))
+                    parsed.suffix_tokens.insert(res_idx, "C")
+
+    def api_clean_junk(self, dir_path: str = "", dry_run: bool = True, max_depth: int = 2):
+        raw_dir = str(dir_path or "").strip()
+        if not raw_dir:
+            return {"success": False, "message": "请提供 dir_path 参数"}
+        clean_path = "/" + raw_dir.strip("/")
+        depth = max(1, min(3, int(max_depth or 2)))
+        found: List[Dict[str, Any]] = []
+        deleted: List[Dict[str, Any]] = []
+        scanned_dirs = 0
+
+        use_local = self._target_storage() == "local"
+        if not use_local and Path(clean_path).exists():
+            # Explicit non-library local path only exists on local disk; check u115 first otherwise
+            pass
+
+        if not use_local:
+            sc = StorageChain()
+            with _U115_LOCK:
+                u115_oper = Cloud115Watcher.get_u115_oper(sc)
+                root_item = sc.get_item(FileItem(storage="u115", path=clean_path + "/")) or sc.get_item(
+                    FileItem(storage="u115", path=clean_path)
+                )
+                if not root_item or not u115_oper:
+                    if not Path(clean_path).exists():
+                        return {"success": False, "message": f"115 路径不存在或未挂载: {clean_path}"}
+                    use_local = True
+                else:
+                    queue: List[Tuple[FileItem, int]] = [(root_item, 1)]
+                    while queue:
+                        cur_dir, cur_d = queue.pop(0)
+                        scanned_dirs += 1
+                        entries = sc.list_files(cur_dir, recursion=False) or []
+                        for it in entries:
+                            if it.type == "dir":
+                                if cur_d < depth:
+                                    queue.append((it, cur_d + 1))
+                            elif it.type == "file":
+                                sz = getattr(it, "size", None)
+                                if is_junk_ad_file(it.name, sz):
+                                    rec = {"path": it.path, "name": it.name, "size": sz, "storage": "u115"}
+                                    found.append(rec)
+                                    if not dry_run:
+                                        try:
+                                            if u115_oper.delete(it):
+                                                deleted.append(rec)
+                                                mirror_p = Path(it.path)
+                                                if it.path.startswith("/媒体库") and mirror_p.is_file():
+                                                    mirror_p.unlink(missing_ok=True)
+                                        except Exception:
+                                            pass
+                        if queue:
+                            time.sleep(0.2)
+
+        if use_local:
+            lp = Path(clean_path)
+            if not lp.exists() or not lp.is_dir():
+                return {"success": False, "message": f"本地目录不存在: {clean_path}"}
+            queue_local: List[Tuple[Path, int]] = [(lp, 1)]
+            while queue_local:
+                cur_lp, cur_d = queue_local.pop(0)
+                scanned_dirs += 1
+                try:
+                    entries_local = sorted(cur_lp.iterdir())
+                except OSError:
+                    continue
+                for p in entries_local:
+                    if p.is_dir():
+                        if cur_d < depth:
+                            queue_local.append((p, cur_d + 1))
+                    elif p.is_file():
+                        try:
+                            sz = p.stat().st_size
+                        except OSError:
+                            sz = None
+                        if is_junk_ad_file(p.name, sz):
+                            rec = {"path": str(p), "name": p.name, "size": sz, "storage": "local"}
+                            found.append(rec)
+                            if not dry_run:
+                                try:
+                                    p.unlink()
+                                    deleted.append(rec)
+                                except Exception:
+                                    pass
+
+        return {
+            "success": True,
+            "storage": "local" if use_local else "u115",
+            "dry_run": bool(dry_run),
+            "dir": clean_path,
+            "max_depth": depth,
+            "scanned_dirs": scanned_dirs,
+            "found_count": len(found),
+            "deleted_count": len(deleted),
+            "found": found,
+            "deleted": deleted,
+        }
+
+    def _prepare_cloud115_candidate(
+        self,
+        video_item: FileItem,
+        sibling_subs: List[FileItem],
+        parent_dir_item: Optional[FileItem],
+    ) -> Tuple[Optional[ParsedFile], Optional[JavMetadata], Optional[Path], Optional[SubtitleResult]]:
+        """Read-only per-item prep (parse, scrape/translate, pre-fetch subtitle) safe for worker threads."""
+        parsed = parse_file(
+            video_item.path,
+            extra_context=parent_dir_item.name if parent_dir_item else "",
+            file_filter=self._file_filter,
+        )
+        if not parsed:
+            return None, None, None, None
+        parsed = self._enrich_parsed_from_mteam(parsed)
+        self._apply_sibling_sub_badge(parsed, sibling_subs)
+
+        meta = self._scrape_and_translate(parsed)
+        if not meta or meta.source == "local":
+            return parsed, meta, None, None
+
+        pre_tmp: Optional[Path] = None
+        pre_sub_res: Optional[SubtitleResult] = None
+        sub_finder = getattr(self, "_sub_finder", None)
+        if (
+            bool(self._config.get("sub_enabled", True))
+            and sub_finder
+            and not sibling_subs
+            and parsed.category != "domestic"
+        ):
+            expected_dur: Optional[float] = None
+            if getattr(meta, "runtime", 0):
+                try:
+                    if int(meta.runtime) > 0:
+                        expected_dur = float(int(meta.runtime) * 60)
+                except Exception:
+                    pass
+            pre_tmp = Path(tempfile.mkdtemp(prefix="javpre_"))
+            try:
+                pre_sub_res = sub_finder.find_and_prepare(
+                    parsed=parsed,
+                    out_dir=pre_tmp,
+                    stem=parsed.output_stem,
+                    source_video=None,
+                    expected_duration_sec=expected_dur,
+                )
+                if pre_sub_res and pre_sub_res.language == "chs" and bool(self._config.get("sub_auto_badge", True)):
+                    parsed.has_chinese_sub = True
+            except Exception:
+                pass
+        return parsed, meta, pre_tmp, pre_sub_res
 
     def run_cloud115_watch(self, force: bool = False) -> Dict[str, Any]:
         if not self._enabled or not self._watcher or self._target_storage() != "u115":
             return {"skipped": True, "reason": "disabled"}
-        if not self._scan_lock.acquire(blocking=False):
+        scan_lock = getattr(self, "_scan_lock", _GLOBAL_SCAN_LOCK)
+        if not scan_lock.acquire(blocking=False):
             return {"skipped": True, "reason": "already_running"}
 
         summary = {"scanned": 0, "processed": 0, "errors": 0, "life_events": 0, "items": []}
@@ -1750,6 +2055,8 @@ class JavOrganizer(_PluginBase):
             cookie = str(self._config.get("cloud115_cookie", "") or "").strip()
             if cookie and not force:
                 evs = self._watcher.poll_life_events(cookie)
+                if getattr(self._watcher, "last_cookie_error", ""):
+                    self._notify_115_cookie_expired(self._watcher.last_cookie_error)
                 summary["life_events"] = len(evs)
                 if (
                     len(evs) == 0
@@ -1779,101 +2086,174 @@ class JavOrganizer(_PluginBase):
             mode = str(self._config.get("cloud115_mode", "move") or "move").lower()
             clean_empty = bool(self._config.get("cloud115_clean_empty", True))
 
-            for video_item, sibling_subs, parent_dir_item in candidates:
-                fkey = f"u115:{video_item.fileid or video_item.path}"
-                parsed = parse_file(video_item.path, extra_context=parent_dir_item.name if parent_dir_item else "",
-                                    file_filter=self._file_filter)
-                if not parsed:
-                    continue
-                parsed = self._enrich_parsed_from_mteam(parsed)
-                video_stem = PurePosixPath(video_item.name).stem.casefold()
-                matching_subs = {}
-                for sub_item in sibling_subs:
-                    sub_stem = PurePosixPath(sub_item.name).stem.casefold()
-                    sub_info = parse_file(sub_item.name, file_filter=self._file_filter)
-                    if (sub_stem == video_stem or sub_stem.startswith(video_stem + ".")
-                            or (sub_info and (sub_info.number, sub_info.part_suffix) == (parsed.number, parsed.part_suffix))):
-                        matching_subs.setdefault(PurePosixPath(sub_item.name).suffix.lower(), sub_item)
+            def _iter_prepared_candidates():
+                if len(candidates) <= 1:
+                    for c in candidates:
+                        yield c, self._prepare_cloud115_candidate(*c)
+                    return
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="javorg_pre") as pool:
+                    pending = deque()
+                    it = iter(candidates)
+                    while len(pending) < 4:
+                        try:
+                            c = next(it)
+                            pending.append((c, pool.submit(self._prepare_cloud115_candidate, *c)))
+                        except StopIteration:
+                            break
+                    while pending:
+                        c, fut = pending.popleft()
+                        try:
+                            nx = next(it)
+                            pending.append((nx, pool.submit(self._prepare_cloud115_candidate, *nx)))
+                        except StopIteration:
+                            pass
+                        try:
+                            prep = fut.result()
+                        except Exception:
+                            prep = (None, None, None, None)
+                        yield c, prep
 
-                meta = self._scrape_and_translate(parsed)
-                if not meta or meta.source == "local":
-                    logger.info(f"[JavOrganizer] 115 监控跳过未命中在线源的文件: {video_item.path}")
-                    self._watcher.mark_processed(fkey, video_item.path, "", "skipped_no_meta")
-                    continue
-                folder_abs, file_abs, _ = build_target_paths(
-                    parsed=parsed,
-                    default_root=self._default_target_root(),
-                    meta=meta,
-                    naming=self._config,
-                )
-                dest_name = PurePosixPath(file_abs).name
-                dest_stem = PurePosixPath(file_abs).stem
-
-                with _U115_LOCK:
-                    dest_dir_item = Cloud115Watcher.ensure_u115_folder(storagechain, folder_abs)
-                    if not dest_dir_item:
-                        summary["errors"] += 1
+            for (video_item, sibling_subs, parent_dir_item), (parsed, meta, pre_tmp, pre_sub_res) in _iter_prepared_candidates():
+                try:
+                    fkey = f"u115:{video_item.fileid or video_item.path}"
+                    if not parsed:
+                        continue
+                    if not meta or meta.source == "local":
+                        logger.info(f"[JavOrganizer] 115 监控跳过未命中在线源的文件: {video_item.path}")
+                        self._watcher.mark_processed(fkey, video_item.path, "", "skipped_no_meta")
+                        continue
+                    if self._watcher.is_processed(fkey):
                         continue
 
-                    ok = (
-                        u115_oper.copy(video_item, Path(folder_abs), dest_name)
-                        if mode == "copy"
-                        else u115_oper.move(video_item, Path(folder_abs), dest_name)
+                    folder_abs, file_abs, _ = build_target_paths(
+                        parsed=parsed,
+                        default_root=self._default_target_root(),
+                        meta=meta,
+                        naming=self._config,
                     )
-                    if not ok:
-                        summary["errors"] += 1
-                        continue
+                    dest_name = PurePosixPath(file_abs).name
+                    dest_stem = PurePosixPath(file_abs).stem
+                    moved_file_abs = file_abs
 
-                    # Also move/copy sibling subtitles in 115 folder
-                    moved_subs: List[FileItem] = []
-                    for sub_ext, sub_item in matching_subs.items():
-                        sub_new_name = f"{dest_stem}.chs{sub_ext}"
-                        sub_ok = (
-                            u115_oper.copy(sub_item, Path(folder_abs), sub_new_name)
+                    with _U115_LOCK:
+                        dest_dir_item = Cloud115Watcher.ensure_u115_folder(storagechain, folder_abs)
+                        if not dest_dir_item:
+                            summary["errors"] += 1
+                            continue
+
+                        ok = (
+                            u115_oper.copy(video_item, Path(folder_abs), dest_name)
                             if mode == "copy"
-                            else u115_oper.move(sub_item, Path(folder_abs), sub_new_name)
+                            else u115_oper.move(video_item, Path(folder_abs), dest_name)
                         )
-                        if sub_ok:
-                            sub_path = f"{folder_abs}/{sub_new_name}"
-                            moved_subs.append(storagechain.get_item(FileItem(storage="u115", path=sub_path)) or FileItem(
-                                storage="u115", path=sub_path, name=sub_new_name, type="file",
-                                fileid=sub_item.fileid if mode == "move" else None, size=sub_item.size,
-                            ))
+                        if not ok and mode != "copy":
+                            if storagechain.get_item(FileItem(storage="u115", path=video_item.path)) is None:
+                                moved_fallback = f"{folder_abs}/{video_item.name}"
+                                if storagechain.get_item(FileItem(storage="u115", path=moved_fallback)):
+                                    moved_file_abs = moved_fallback
+                                ok = True
+                        if not ok:
+                            summary["errors"] += 1
+                            continue
 
-                    new_video_item = storagechain.get_item(FileItem(storage="u115", path=file_abs)) or FileItem(
-                        storage="u115", path=file_abs, name=dest_name, type="file", size=video_item.size,
-                        fileid=video_item.fileid if mode == "move" else None,
-                    )
+                        # Also move/copy sibling subtitles in 115 folder
+                        moved_subs: List[FileItem] = []
+                        for sub_item in sibling_subs:
+                            sub_ext = Path(sub_item.name).suffix.lower()
+                            sub_new_name = f"{dest_stem}.chs{sub_ext}"
+                            sub_ok = (
+                                u115_oper.copy(sub_item, Path(folder_abs), sub_new_name)
+                                if mode == "copy"
+                                else u115_oper.move(sub_item, Path(folder_abs), sub_new_name)
+                            )
+                            if not sub_ok and mode != "copy":
+                                if storagechain.get_item(FileItem(storage="u115", path=f"{folder_abs}/{sub_new_name}")):
+                                    try:
+                                        u115_oper.delete(sub_item)
+                                        sub_ok = True
+                                    except Exception:
+                                        pass
+                            if sub_ok:
+                                moved_subs.append(sub_item)
 
-                if moved_subs and bool(self._config.get("sub_auto_badge", True)):
-                    parsed.has_chinese_sub = True
-                final_path = self._post_process_item(
-                    entry_type="115转存",
-                    parsed=parsed,
-                    source_video=None,
-                    target_item=new_video_item,
-                    target_diritem=dest_dir_item,
-                    cloud_sibling_subs=moved_subs,
-                )
-                self._watcher.mark_processed(fkey, video_item.path, final_path, "done")
-                dest_key = f"u115:{new_video_item.fileid or new_video_item.path}"
-                if dest_key != fkey:
-                    self._watcher.mark_processed(dest_key, video_item.path, final_path, "done")
+                        moved_name = PurePosixPath(moved_file_abs).name
+                        new_video_item = storagechain.get_item(FileItem(storage="u115", path=moved_file_abs)) or FileItem(
+                            storage="u115", path=moved_file_abs, name=moved_name, type="file"
+                        )
 
-                # Clean empty source subfolder after move
-                if mode == "move" and clean_empty and parent_dir_item:
+                    final_file_abs = self._post_process_item(
+                        entry_type="115转存",
+                        parsed=parsed,
+                        source_video=None,
+                        target_item=new_video_item,
+                        target_diritem=dest_dir_item,
+                        cloud_sibling_subs=moved_subs,
+                        pre_scraped_meta=meta,
+                        pre_sub_res=pre_sub_res,
+                    ) or moved_file_abs
+                    self._watcher.mark_processed(fkey, video_item.path, final_file_abs, "done")
+
+                    # Clean leftover subtitles, system/ad junk, & empty source subfolder after move
+                    if mode == "move" and parent_dir_item and (clean_junk or clean_empty):
+                        with _U115_LOCK:
+                            try:
+                                rem = storagechain.list_files(parent_dir_item, recursion=False) or []
+                                if clean_empty and is_cleanable_watch_subfolder(
+                                    parent_dir_item.name, rem, clean_junk=clean_junk
+                                ):
+                                    if u115_oper.delete(parent_dir_item):
+                                        deleted_parent_ids.add(str(getattr(parent_dir_item, "fileid", "") or parent_dir_item.path))
+                                        summary["cleaned_dirs"].append(parent_dir_item.path)
+                                        logger.info(
+                                            f"[JavOrganizer] 已清理 115 来源目录（空/系统元数据/广告与残留字幕）: {parent_dir_item.path}"
+                                        )
+                                elif (
+                                    clean_junk
+                                    and rem
+                                    and all(is_disposable_cloud_entry(x, allow_subtitles=False) for x in rem)
+                                ):
+                                    deleted_names: List[str] = []
+                                    for jf in rem:
+                                        try:
+                                            if u115_oper.delete(jf):
+                                                deleted_names.append(jf.name)
+                                        except Exception:
+                                            pass
+                                    if deleted_names:
+                                        logger.info(
+                                            f"[JavOrganizer] 已清理 115 来源目录垃圾文件 ({len(deleted_names)} 个): "
+                                            f"{parent_dir_item.path} -> {', '.join(deleted_names)}"
+                                        )
+                            except Exception:
+                                pass
+
+                    summary["processed"] += 1
+                    summary["items"].append({"number": parsed.number, "dest": final_file_abs})
+                finally:
+                    if pre_tmp and pre_tmp.exists():
+                        shutil.rmtree(pre_tmp, ignore_errors=True)
+
+            # Sweep historical empty / @eaDir-only / leftover-sub-only JAV folders left in 115 watch dirs
+            if mode == "move" and clean_empty and cleanable_dirs:
+                for dir_item, _ in cleanable_dirs:
+                    dkey = str(getattr(dir_item, "fileid", "") or dir_item.path)
+                    if dkey in deleted_parent_ids:
+                        continue
                     with _U115_LOCK:
                         try:
-                            rem = storagechain.list_files(parent_dir_item, recursion=False)
-                            if rem == [] and parent_dir_item.path.rstrip('/') != self._default_target_root().rstrip('/'):
-                                self._delete_empty_115_folder(u115_oper, parent_dir_item)
+                            rem = storagechain.list_files(dir_item, recursion=False) or []
+                            if is_cleanable_watch_subfolder(dir_item.name, rem, clean_junk=clean_junk):
+                                if u115_oper.delete(dir_item):
+                                    deleted_parent_ids.add(dkey)
+                                    summary["cleaned_dirs"].append(dir_item.path)
+                                    logger.info(
+                                        f"[JavOrganizer] 已清理 115 监控残留文件夹 ({len(rem)} 项残留): {dir_item.path}"
+                                    )
+                                    time.sleep(1.5)
                         except Exception:
                             pass
-
-                summary["processed"] += 1
-                summary["items"].append({"number": parsed.number, "dest": final_path})
         finally:
-            self._scan_lock.release()
+            scan_lock.release()
         return summary
 
     # ------------------------------------------------------------------
@@ -3699,6 +4079,113 @@ class JavOrganizer(_PluginBase):
         return {"success": True, "started": True, "message": f"已启动后台批量 AI 重译任务 (since={since})"}
 
     # ------------------------------------------------------------------
+    # 115 Cookie Alert & Batch Offline Engine Helpers
+    # ------------------------------------------------------------------
+    def _send_plugin_notify(self, title: str, text: str) -> None:
+        try:
+            mtype = NotificationType.Plugin if NotificationType is not None else None
+            kwargs: Dict[str, Any] = {"title": title, "text": text}
+            if mtype is not None:
+                kwargs["mtype"] = mtype
+            self.post_message(**kwargs)
+        except Exception as e:
+            logger.debug(f"[JavOrganizer] 发送系统通知失败: {e}")
+
+    def _notify_115_cookie_expired(self, reason: str) -> None:
+        now = time.time()
+        last_ts = float(_RT.get("ck_alert_ts") or 0.0)
+        if (now - last_ts) < 21600:
+            return
+        _RT["ck_alert_ts"] = now
+        logger.warning(f"[JavOrganizer] {reason}")
+        if bool(self._config.get("batch_offline_notify", True)):
+            self._send_plugin_notify(
+                "⚠️ JavOrganizer 115 Cookie 已失效",
+                f"检测到 {reason}。\n请前往插件设置「115 网盘」更新 115 Cookie，以免影响 115 转存监控与离线任务。",
+            )
+
+    def _collect_owned_numbers_for_batch(self) -> set[str]:
+        owned: set[str] = set()
+        try:
+            owned.update(self._done_numbers_from_history())
+        except Exception:
+            pass
+        scan_roots: List[str] = []
+        for k in ("local_mirror_dir", "target_local_root"):
+            v = str((self._config or {}).get(k, "") or "").strip()
+            if v and v not in scan_roots:
+                scan_roots.append(v)
+        for root_str in scan_roots:
+            if not os.path.isdir(root_str):
+                continue
+            for rdir, _, files in os.walk(root_str):
+                for fn in files:
+                    low = fn.lower()
+                    if low.endswith((".strm", ".mp4", ".mkv", ".avi", ".ts", ".nfo")):
+                        p = parse_file(os.path.join(rdir, fn))
+                        if p and p.number:
+                            owned.add(p.number.upper())
+        return owned
+
+    def _build_batch_offline_manager(self) -> BatchOfflineManager:
+        data_dir = getattr(self, "_data_dir", Path("/config/plugins/JavOrganizer"))
+        return BatchOfflineManager(
+            data_dir=data_dir,
+            get_config_fn=lambda: dict(getattr(self, "_config", {}) or {}),
+            get_owned_numbers_fn=self._collect_owned_numbers_for_batch,
+            trigger_scan_fn=lambda: self.run_cloud115_watch(force=True),
+            notify_fn=self._send_plugin_notify,
+        )
+
+    def api_batch_offline(
+        self,
+        action: str = "status",
+        links: str = "",
+        file_path: str = "",
+        zip_password: str = "",
+        ed2k_only: bool = True,
+        dedup: bool = True,
+        notify: bool = True,
+        batch_size: int = 85,
+        cooldown: int = 60,
+        wait_timeout: int = 3600,
+    ) -> Dict[str, Any]:
+        mgr = getattr(self, "_batch_offline", None) or self._build_batch_offline_manager()
+        self._batch_offline = mgr
+        act = str(action or "status").strip().lower()
+        if act == "status":
+            return {"success": True, "status": mgr.get_status()}
+        if act == "pause":
+            return mgr.pause("API 请求暂停")
+        if act == "reset":
+            return mgr.reset()
+        if act in ("import", "start"):
+            imported = None
+            if links.strip() or file_path.strip():
+                try:
+                    imported = mgr.import_and_save_queue(
+                        links_text=links,
+                        file_path=file_path,
+                        zip_password=zip_password,
+                        ed2k_only=ed2k_only,
+                        dedup=dedup,
+                    )
+                except Exception as e:
+                    return {"success": False, "message": str(e)}
+            if act == "import":
+                return {"success": True, "imported": imported, "status": mgr.get_status()}
+            res = mgr.start(
+                batch_size=batch_size,
+                cooldown=cooldown,
+                notify=notify,
+                wait_timeout=wait_timeout,
+            )
+            if imported is not None:
+                res["imported"] = imported
+            return res
+        return {"success": False, "message": f"未知 action: {act}"}
+
+    # ------------------------------------------------------------------
     # Dynamic 115 directory options for UI form
     # ------------------------------------------------------------------
     @staticmethod
@@ -4179,8 +4666,18 @@ class JavOrganizer(_PluginBase):
                                 _switch("sub_subtitlecat", "SubtitleCat 字幕", md=4),
                             ),
                             _row(
+                                _switch("sub_opensubtitles", "OpenSubtitles 字幕", md=4),
+                                _switch("sub_subdl", "SubDL 字幕", md=4),
+                                _switch("sub_skip_if_hardsub", "已有硬字幕(-C/UC)跳过在线", md=4),
+                            ),
+                            _row(
                                 _switch("sub_translate_foreign", "AI 翻译外语字幕", md=4),
                                 _switch("sub_auto_badge", "字幕命中自动加「中字」标", md=4),
+                                _switch("sub_ffsubsync", "本地整理启用音轨自动校轴（免安装）", md=4),
+                            ),
+                            _row(
+                                _field("VTextField", "opensubtitles_api_key", "OpenSubtitles API Key（可选）", md=6, type="password", autocomplete="new-password", placeholder="开启 OpenSubtitles 时填写免费 Api-Key"),
+                                _field("VTextField", "subdl_api_key", "SubDL API Key（可选）", md=6, type="password", autocomplete="new-password", placeholder="开启 SubDL 时填写免费 API Key"),
                             ),
                             _row(
                                 _field("VPathField", "local_sub_dir", "本地字幕库目录（可选）", md=12, storage="local", placeholder="/pt/subtitles（优先于在线下载匹配）"),
@@ -4309,6 +4806,79 @@ class JavOrganizer(_PluginBase):
                                 _switch("batch_retranslate_sync_emby", "同步更新 Emby 元数据", md=4),
                                 _switch("batch_retranslate_reset_checkpoint", "清空断点从头重译", md=4),
                                 _switch("batch_retranslate_run_once", "保存后立即启动批量重译", md=4),
+                            ),
+                        ],
+                    ),
+                    (
+                        "115 批量离线入库（ed2k / 磁力 · 流控断点）",
+                        "mdi-cloud-upload-outline",
+                        [
+                            _row(
+                                _field(
+                                    "VTextarea",
+                                    "batch_offline_links",
+                                    "粘贴离线链接（每行一条，可选）",
+                                    md=12,
+                                    rows=4,
+                                    placeholder="ed2k://|file|...\nmagnet:?xt=urn:btih:...",
+                                    hint="保存启动后将自动清空此输入框；大数据包建议用下方文件/压缩包路径",
+                                    persistentHint=True,
+                                ),
+                            ),
+                            _row(
+                                _field(
+                                    "VPathField",
+                                    "batch_offline_file",
+                                    "或选择 .txt / .zip 链接文件（可选）",
+                                    md=8,
+                                    storage="local",
+                                    placeholder="/config/plugins/JavOrganizer/links.zip",
+                                ),
+                                _field(
+                                    "VTextField",
+                                    "batch_offline_zip_pwd",
+                                    "ZIP 解压密码（可选）",
+                                    md=4,
+                                    type="password",
+                                    autocomplete="new-password",
+                                    placeholder="无密码可留空",
+                                ),
+                            ),
+                            _row(
+                                _switch("batch_offline_ed2k_only", "仅提交秒离线率最高的 ed2k", md=4),
+                                _switch("batch_offline_dedup", "包内 + 已有库双重去重", md=4),
+                                _switch("batch_offline_notify", "CK 失效 / 进度微信通知", md=4),
+                            ),
+                            _row(
+                                _field(
+                                    "VTextField",
+                                    "batch_offline_batch_size",
+                                    "每批链接数（1~100）",
+                                    md=4,
+                                    type="number",
+                                ),
+                                _field(
+                                    "VTextField",
+                                    "batch_offline_cooldown",
+                                    "批次间隔冷却（秒）",
+                                    md=4,
+                                    type="number",
+                                ),
+                                _field(
+                                    "VSelect",
+                                    "batch_offline_action",
+                                    "保存后批量离线操作",
+                                    md=4,
+                                    items=[
+                                        {"title": "不操作（保持当前状态）", "value": "none"},
+                                        {"title": "保存后启动 / 继续断点", "value": "start"},
+                                        {"title": "仅导入去重队列暂不启动", "value": "import"},
+                                        {"title": "暂停当前批量任务", "value": "pause"},
+                                        {"title": "重置并清空当前队列", "value": "reset"},
+                                    ],
+                                    hint="操作触发后会自动重置为「不操作」",
+                                    persistentHint=True,
+                                ),
                             ),
                         ],
                     ),
@@ -4460,6 +5030,12 @@ class JavOrganizer(_PluginBase):
             "sub_enabled": True,
             "sub_thunder": True,
             "sub_subtitlecat": True,
+            "sub_opensubtitles": False,
+            "opensubtitles_api_key": "",
+            "sub_subdl": False,
+            "subdl_api_key": "",
+            "sub_skip_if_hardsub": True,
+            "sub_ffsubsync": False,
             "sub_translate_foreign": False,
             "sub_auto_badge": True,
             "local_sub_dir": "",
@@ -4485,6 +5061,15 @@ class JavOrganizer(_PluginBase):
             "batch_retranslate_sync_emby": True,
             "batch_retranslate_reset_checkpoint": False,
             "batch_retranslate_run_once": False,
+            "batch_offline_links": "",
+            "batch_offline_file": "",
+            "batch_offline_zip_pwd": "",
+            "batch_offline_ed2k_only": True,
+            "batch_offline_dedup": True,
+            "batch_offline_notify": True,
+            "batch_offline_batch_size": 85,
+            "batch_offline_cooldown": 60,
+            "batch_offline_action": "none",
             "mteam_enabled": False,
             "mteam_run_once": False,
             "mteam_keyword": "LTX",
@@ -4508,6 +5093,11 @@ class JavOrganizer(_PluginBase):
         bt_running = bool(bt.get("running", False))
         bt_text = f"{bt.get('done', 0)}/{bt.get('total', 0)}" if bt_running else "空闲"
         bt_color = "warning" if bt_running else "secondary"
+
+        bo_mgr = getattr(self, "_batch_offline", None)
+        if bo_mgr is None and hasattr(self, "_data_dir"):
+            bo_mgr = self._build_batch_offline_manager()
+        bo = bo_mgr.get_status() if bo_mgr is not None else {}
 
         def _stat_card(label: str, value: str, icon: str, color: str) -> dict:
             return {
@@ -4585,7 +5175,7 @@ class JavOrganizer(_PluginBase):
                 }
             )
 
-        return [
+        elements = [
             {
                 "component": "VRow",
                 "props": {"dense": True, "class": "mb-3"},
@@ -4598,6 +5188,79 @@ class JavOrganizer(_PluginBase):
             },
             self._download_status_card(),
             self._ed2k_page_card(),
+        ]
+
+        if bo.get("total_items", 0) > 0:
+            bo_total = int(bo["total_items"])
+            bo_idx = int(bo["next_index"])
+            bo_pct = round(min(100.0, (bo_idx * 100.0) / max(1, bo_total)), 1)
+            bo_st = str(bo.get("status") or "ready")
+            bo_chip_map = {
+                "running": ("运行中", "primary"),
+                "paused": ("已暂停", "warning"),
+                "paused_reload": ("重载续跑中", "info"),
+                "completed": ("已完成", "success"),
+                "ready": ("待启动", "secondary"),
+            }
+            bo_label, bo_color = bo_chip_map.get(bo_st, (bo_st, "secondary"))
+            bo_info = (
+                f"已提交 {bo_idx} / {bo_total}（第 {bo.get('batches_done', 0)}/{bo.get('total_batches', 0)} 批 · {bo_pct}%）"
+                f"  |  新建 {bo.get('submitted', 0)} · 已存在 {bo.get('already_in_115', 0)} · 失败 {bo.get('failed_count', 0)}"
+                f"  |  库内已有跳过 {bo.get('skipped_owned', 0)}"
+                f"  |  监控目录待消化 {bo.get('watch_items_now', 0)}"
+            )
+            bo_body = [
+                {
+                    "component": "div",
+                    "props": {"class": "d-flex align-center justify-space-between mb-2 flex-wrap ga-2"},
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex align-center ga-2"},
+                            "content": [
+                                {"component": "VIcon", "props": {"icon": "mdi-cloud-upload-outline", "color": bo_color, "size": "small"}},
+                                {"component": "span", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": "115 批量离线入库进度"},
+                                _chip(bo_label, bo_color),
+                            ],
+                        },
+                        {"component": "span", "props": {"class": "text-caption text-medium-emphasis"}, "text": f"更新于 {bo.get('updated_at') or '-'}"},
+                    ],
+                },
+                {
+                    "component": "VProgressLinear",
+                    "props": {"modelValue": bo_pct, "color": bo_color, "height": 8, "rounded": True, "class": "mb-2"},
+                },
+                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": bo_info},
+            ]
+            if bo.get("paused_reason"):
+                bo_body.append(
+                    {
+                        "component": "VAlert",
+                        "props": {"type": "warning", "variant": "tonal", "density": "compact", "class": "mt-2"},
+                        "text": f"暂停原因：{bo['paused_reason']}",
+                    }
+                )
+            elements.append(
+                {
+                    "component": "VRow",
+                    "props": {"dense": True, "class": "mb-3"},
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {
+                                    "component": "VCard",
+                                    "props": {"variant": "outlined"},
+                                    "content": [{"component": "VCardText", "props": {"class": "py-3 px-4"}, "content": bo_body}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        elements.append(
             {
                 "component": "VRow",
                 "content": [
@@ -4648,8 +5311,15 @@ class JavOrganizer(_PluginBase):
                         ],
                     }
                 ],
-            },
-        ]
+            }
+        )
+        return elements
 
     def stop_service(self):
+        bo_mgr = getattr(self, "_batch_offline", None)
+        if bo_mgr is not None:
+            try:
+                bo_mgr.pause_for_reload()
+            except Exception:
+                pass
         self._enabled = False

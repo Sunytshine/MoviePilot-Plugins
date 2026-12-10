@@ -1,4 +1,4 @@
-# JavOrganizer 1.2.12 · 安装与配置说明
+# JavOrganizer 1.3.1 · 安装与配置说明
 
 JavOrganizer 为 MoviePilot V3 提供 115 和本地影片的自动整理、元数据刮削、字幕和封面下载，以及 qBittorrent 下载完成后入库和 ED2K 月度导出。
 
@@ -69,8 +69,15 @@ JavOrganizer 为 MoviePilot V3 提供 115 和本地影片的自动整理、元�
 | 基础设置 | 默认可复用 MoviePilot 系统代理。需要单独代理时关闭「复用 MP 系统代理」，填「自定义代理地址」。 |
 | 刮削与翻译 | Gemini 或 OpenAI 兼容引擎需要对应的 AI API Key。兼容服务可补填 Base URL。先保存引擎、Key 和地址，再点「读取当前 AI 模型列表」，选择模型后再次保存。也可用免费 Google 翻译或关闭翻译。JavDB Cookie 按需填写。 |
 | 备用刮削 | 普通来源全部无结果时才启用备用。FC2 番号先试「FC2 官方备用刮削」，再试「ThePornDB 备用刮削」；其他番号只试 ThePornDB。FC2 官方站无需 Key，ThePornDB 未填 API Key 时会跳过。已有缓存可通过手动重刮刷新。 |
-| 封面与字幕 | 可调整海报角标、字体、位置。开启同步中文字幕后，依次尝试本地同级字幕、本地字幕库、迅雷和 SubtitleCat；也可按需启用 AI 翻译外语字幕。 |
+| 封面与字幕 | 可调整海报角标、字体、位置。字幕会依次尝试本地同级字幕、本地字幕库、迅雷、SubtitleCat，以及按需启用的 OpenSubtitles 和 SubDL。启用「本地整理音轨自动校轴」后，会用内置 ffmpeg 与 FFT 校正在线字幕时间轴，无需另装 ffmpeg；也可按需启用 AI 翻译外语字幕。 |
 | 外部联动 | 使用 OneSTRM 时填其 Webhook，例如 `http://<OneSTRM_IP>:18003/update_db/moviepilot`。需要刷新 Emby 时先在 MoviePilot 配好媒体服务器，再开启「自动刷新 Emby 与女优头像」。 |
+
+## 115 批量离线入库
+
+- 在「115 网盘」填写有效 Cookie，并配置转存监控目录。Cookie 失效时，插件会记录原因；开启批量离线通知后也会发送 MoviePilot 通知。
+- 在「115 批量离线入库」粘贴 ED2K 或磁力链接，也可以填写服务器可读取的文本、Excel 或压缩包路径。默认对链接和 115 已有内容去重，并优先提交 ED2K。
+- 批量任务支持分批提交、冷却、防风控暂停和热重载续跑。「查看数据」会显示总进度、新建数、已存在数、失败数和监控目录待消化数量。
+- 115 转存监控使用三线程预刮削流水线；文件移动、上传和数据库写入仍按安全顺序执行。现有自定义目录模板、分类规则和文件筛选继续生效。
 
 ## qB 下载、空间和 ED2K
 
@@ -102,5 +109,7 @@ JavOrganizer 为 MoviePilot V3 提供 115 和本地影片的自动整理、元�
 | `POST /scan_local`、`POST /scan_115?force=true` | 立即扫描相应的待整理目录；`force=true` 可跳过 115 生活事件的等待窗口。 |
 | `POST /rescue_local` | 补救滞留在本地下载目录的影片。 |
 | `POST /manual_rescrape`、`POST /batch_retranslate` | 手动重刮目录、重译历史条目；一般用「手动工具」填写参数更方便。 |
+| `POST /batch_offline` | 导入、启动、暂停、重置或查询 115 批量离线任务。 |
+| `POST /clean_junk` | 预览或清理指定本地/115 目录中的广告垃圾文件；默认仅预览。 |
 
 Cookie、API Key 和运行时数据库应留在自己的 MoviePilot 实例，避免上传到插件仓库。

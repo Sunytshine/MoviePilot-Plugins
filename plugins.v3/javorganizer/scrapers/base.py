@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from typing import Any, Dict, Optional
 
 import requests
@@ -24,16 +25,32 @@ class HttpClient:
         use_mp_proxy: bool = True,
     ):
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": DEFAULT_UA,
-                "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
-            }
-        )
-        proxies = self._resolve_proxies(proxy, use_mp_proxy)
-        if proxies:
-            self.session.proxies.update(proxies)
+        self._proxies = self._resolve_proxies(proxy, use_mp_proxy)
+        self._local = threading.local()
+        self._session_override: Optional[requests.Session] = None
+
+    @property
+    def session(self) -> requests.Session:
+        """Return per-thread requests.Session (or explicit override if assigned)."""
+        if self._session_override is not None:
+            return self._session_override
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(
+                {
+                    "User-Agent": DEFAULT_UA,
+                    "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
+                }
+            )
+            if self._proxies:
+                sess.proxies.update(self._proxies)
+            self._local.session = sess
+        return sess
+
+    @session.setter
+    def session(self, value: Optional[requests.Session]) -> None:
+        self._session_override = value
 
     @staticmethod
     def _resolve_proxies(proxy: Optional[str], use_mp_proxy: bool) -> Optional[Dict[str, str]]:

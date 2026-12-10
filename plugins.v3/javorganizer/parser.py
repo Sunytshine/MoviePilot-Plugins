@@ -12,18 +12,19 @@ VIDEO_EXTS = frozenset("." + ext for ext in DEFAULT_EXTENSIONS)
 
 # Patterns that strongly indicate non-JAV regular TV/movies
 NON_JAV_RE = re.compile(
-    r"(?:^|[.\s_\-\[])(S\d{1,2}E\d{1,4}|Season\s*\d+|EP\d{2,4}|WEB-DL|REMUX|HDR10|DV\.H265|"
+    r"(?:^|[.\s_\-\[])(S\d{1,2}E\d{1,4}|Season\s*\d+|EP\d{2,4}|WEB-DL|HDR10|DV\.H265|"
     r"HDTV|1080i|720i|FIFA|World\.?Cup|Championship|Super\.?League)(?:[.\s_\-\]]|$)",
     re.IGNORECASE,
 )
 
-BLURAY_RE = re.compile(r"(?:^|[.\s_\-\[])(BluRay|BDRip)(?:[.\s_\-\]]|$)", re.IGNORECASE)
+BLURAY_RE = re.compile(r"(?:^|[.\s_\-\[])(BluRay|BDRip|REMUX)(?:[.\s_\-\]]|$)", re.IGNORECASE)
 
 # Common noise words & domain prefixes to strip before parsing
 NOISE_RE = re.compile(
     r"(?:[a-z0-9.-]+\.(?:com|net|org|la|me|tv|cc|io|xyz|club|info)[@\-_\s]*|"
     r"hhd800\.com@|javdb\.com@|www\.98t\.la@|98t\.la@|sis001@|18p2p@|\[Thz\.la\]|\[98t\.la\]|\[44x\.me\]|"
-    r"1080p|2160p|720p|480p|x264|x265|h\.?264|h\.?265|hevc|aac|flac|BluRay|BDRip|restored_wm|restored|wm|uncensored_leaked)",
+    r"zigou(?=[a-z]{2,6}-\d{2,5})|(?<![A-Z0-9])REMUX(?![A-Z0-9])|"
+    r"1080p|2160p|720p|480p|x264|x265|h\.?264|h\.?265|hevc|aac|flac|BluRay|BDRip|restored_wm|restored|(?<![A-Z0-9])wm(?![A-Z0-9])|uncensored_leaked)",
     re.IGNORECASE,
 )
 
@@ -42,7 +43,8 @@ STANDARD_RE = re.compile(
     r"(?:^|[^A-Z0-9])([A-Z]{2,6})[-_\s]?(\d{2,5})(?=[^0-9]|$)",
     re.IGNORECASE,
 )
-T28_RE = re.compile(r"(?:^|[^A-Z0-9])(T28|S2M|T38)[-_]?(\d{3,4})(?:[^0-9]|$)", re.IGNORECASE)
+T28_RE = re.compile(r"(?:^|[^A-Z0-9])(T28|S2M|T38|3DSVR)[-_]?(\d{3,4})(?:[^0-9]|$)", re.IGNORECASE)
+DMM_CID_RE = re.compile(r"(?:^|[^A-Z0-9])(?:\d{1,2})?([a-z]{2,6})00(\d{3,4})(?:hhb|hmb|e)?(?=$|[^A-Z0-9])", re.IGNORECASE)
 
 FALSE_PREFIXES = {
     "H264", "H265", "X264", "X265", "MPEG", "HEVC", "XVID", "DIVX", "FLAC", "AC3",
@@ -104,12 +106,12 @@ def detect_crack_model(text: str) -> str:
         return ""
     upper = text.upper()
     patterns = (
-        ("LTX", r"(?:^|[-_.\s\[\(【])(?:LTX|JASNA)(?:[-_.\s\]\)】]|模型|破解|$)"),
-        ("TECO", r"(?:^|[-_.\s\[\(【])TECO(?:GAN)?(?:[-_.\s\]\)】]|模型|破解|$)"),
-        ("TGP", r"(?:^|[-_.\s\[\(【])(?:TGP|TG[-_]?PLUS)(?:[-_.\s\]\)】]|模型|破解|$)"),
-        ("LADEN", r"(?:^|[-_.\s\[\(【])LADE[N]?(?:[-_.\s\]\)】]|模型|破解|$)"),
-        ("DCP", r"(?:^|[-_.\s\[\(【])(?:DEEPCREAM|DCP)(?:[-_.\s\]\)】]|模型|破解|$)"),
-        ("JP", r"(?:^|[-_.\s\[\(【])JAVPLAYER(?:[-_.\s\]\)】]|模型|破解|$)"),
+        ("LTX", r"(?:^|[-_.\s\[\(【·•/])(?:LTX|JASNA)(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
+        ("TECO", r"(?:^|[-_.\s\[\(【·•/])TECO(?:GAN)?(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
+        ("TGP", r"(?:^|[-_.\s\[\(【·•/])(?:TGP|TG[-_]?PLUS)(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
+        ("LADEN", r"(?:^|[-_.\s\[\(【·•/])LADE[N]?(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
+        ("DCP", r"(?:^|[-_.\s\[\(【·•/])(?:DEEPCREAM|DCP)(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
+        ("JP", r"(?:^|[-_.\s\[\(【·•/])JAVPLAYER(?:[-_.\s\]\)】·•/]|模型|破解|$)"),
     )
     for name, pat in patterns:
         if re.search(pat, upper):
@@ -224,9 +226,21 @@ def extract_number(text: str) -> Optional[Tuple[str, str]]:
         return None
 
     cleaned = NOISE_RE.sub(" ", text)
+    cleaned = re.sub(
+        r"(?:^|[^0-9])(?:19|20)\d{2}[-./]\d{2}[-./]\d{2}(?=[A-Z]{2,6}-\d{2,5})",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(?<![A-Z0-9])\d(?!DSVR[-_\s])(?=[A-Z]{2,6}-\d{2,5}(?:[^0-9]|$))",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
 
     if BLURAY_RE.search(text):
-        # Allow BluRay/BDRip JAV releases only when an explicit hyphenated JAV ID is present
+        # Allow BluRay/BDRip/REMUX JAV releases only when an explicit hyphenated JAV ID is present
         m_br = re.search(r"(?:^|[^A-Z0-9])(?:\d{3,4})?([A-Z]{2,6})-\d{2,5}(?:[^0-9]|$)", cleaned, re.IGNORECASE)
         if not m_br or m_br.group(1).upper() in FALSE_PREFIXES:
             return None
@@ -284,7 +298,15 @@ def extract_number(text: str) -> Optional[Tuple[str, str]]:
             cat = "amateur"
         return f"{prefix}-{digits}", cat
 
-    # 7. Tokyo-Hot
+    # 7. DMM CID format (e.g. 1start00477hhb -> START-477, 41bndv00388 -> BNDV-388)
+    for m in DMM_CID_RE.finditer(cleaned):
+        prefix = m.group(1).upper()
+        digits = m.group(2)
+        if prefix in FALSE_PREFIXES:
+            continue
+        return f"{prefix}-{digits}", "censored"
+
+    # 8. Tokyo-Hot
     if "TOKYO" in text.upper() or "TOKYOHOT" in text.upper():
         m = TOKYOHOT_RE.search(cleaned)
         if m:

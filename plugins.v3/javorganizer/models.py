@@ -156,6 +156,7 @@ class SubtitleResult:
     language: str = "chs"
     source: str = ""
     translated: bool = False
+    synced: bool = False
 
 
 

@@ -22,6 +22,8 @@ class Cloud115Watcher:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.last_cleanable_dirs: List[Tuple[Any, List[Any]]] = []
+        self.last_cookie_error: str = ""
         self._init_db()
 
     def _init_db(self) -> None:
@@ -87,6 +89,7 @@ class Cloud115Watcher:
 
     def poll_life_events(self, cookie_str: str) -> List[Dict[str, Any]]:
         """Poll 115 Life Events API when cookie is configured. Returns raw event items."""
+        self.last_cookie_error = ""
         if not cookie_str or not cookie_str.strip():
             return []
         cookies = self._parse_cookie(cookie_str)
@@ -104,10 +107,17 @@ class Cloud115Watcher:
                 headers={"User-Agent": "Mozilla/5.0", "Referer": "https://115.com/"},
                 timeout=12,
             )
+            if r.status_code in (401, 403):
+                self.last_cookie_error = f"115 生活事件接口返回 HTTP {r.status_code}"
+                return []
             if r.status_code != 200:
                 return []
             data = r.json()
             if not isinstance(data, dict) or not data.get("state"):
+                ec = data.get("errno") or data.get("errNo") or data.get("errcode") if isinstance(data, dict) else None
+                emsg = str((data.get("error") or data.get("error_msg") or "") if isinstance(data, dict) else "")
+                if ec in (99, 990001) or "登录" in emsg:
+                    self.last_cookie_error = f"115 Cookie 已失效或登录超时 (err={ec} {emsg})".strip()
                 return []
             items = (data.get("data") or {}).get("list") or []
             new_events: List[Dict[str, Any]] = []

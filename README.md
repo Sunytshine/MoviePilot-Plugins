@@ -24,8 +24,8 @@ environment:
 | 插件 | 版本 | 说明 |
 | --- | --- | --- |
 | [自定义网站自动登录](plugins.v3/customsitelogin/README.md) | v1.8.3 | 色花堂多账号、Chiphell 奖励核验、颠影签到与转盘 |
-| [JavOrganizer](plugins.v3/javorganizer/README.md) | v1.2.12 | 115 与本地入库、qB 完成检测、整理状态查询、筛选与命名预览、ED2K 历史月报下载 |
-| [本地文件 eD2k 通知](plugins.v3/ed2kfilenotify/README.md) | v1.3.2 | 并行生成 eD2k，支持真实进度、历史去重、断点续跑与 Excel 管理 |
+| [JavOrganizer](plugins.v3/javorganizer/README.md) | v1.3.1 | 115 批量离线与本地入库、四级字幕同步、qB 完成检测、筛选与命名预览、ED2K 历史月报 |
+| [本地文件 eD2k 通知](plugins.v3/ed2kfilenotify/README.md) | v1.2.1 | 为单个视频或当前目录批量生成 eD2k，支持 Excel 下载及通知附件 |
 
 ## 目录结构
 
