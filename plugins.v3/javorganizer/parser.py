@@ -57,8 +57,10 @@ FALSE_PREFIXES = {
 UNCENSORED_BRANDS = ("1PONDO", "CARIB", "HEYZO", "10MUSUME", "PACO", "TOKYOHOT", "TOKYO-HOT", "KIN8", "MESUBUTA")
 
 DOMESTIC_PREFIX_BRANDS = {
-    # 麻豆传媒
-    **{k: "麻豆传媒" for k in ("MD", "MDX", "MDXS", "MKY", "MSD", "MCY", "MDSR", "MHG", "MDHG", "MDWP", "MDAG", "MDCM", "MPG", "MMZ", "MDCN", "MDL", "MSM", "MTVQ")},
+    # 麻豆传媒 / 爱神 / 蜜桃等
+    **{k: "麻豆传媒" for k in ("MD", "MDX", "MDXS", "MKY", "MSD", "MCY", "MDSR", "MHG", "MDHG", "MDWP", "MDAG", "MDCM", "MPG", "MMZ", "MDCN", "MDL", "MSM", "MTVQ", "BLX", "EMX", "SZL")},
+    "RS": "红斯传媒",
+    "HPP": "麻豆传媒",
     # 天美传媒
     **{k: "天美传媒" for k in ("TM", "TMW", "TMG", "TMY", "TMQ", "TMBC", "TMP", "TMTC", "TMXL")},
     # 91制片厂
@@ -72,9 +74,11 @@ DOMESTIC_PREFIX_BRANDS = {
     # 精东影业
     **{k: "精东影业" for k in ("JD", "JDXYX", "JDSY", "JDYA", "JDYG", "JDTY", "JDKR", "JDMY", "JDSYN")},
     # 皇家华人
-    **{k: "皇家华人" for k in ("RAS", "HJ", "RASS")},
+    **{k: "皇家华人" for k in ("RAS", "HJ", "RASS", "RATW")},
     # 糖心Vlog / 爱豆 / 大象 / 葫芦 / 香蕉 / 兔子 / 扣扣 / 杏吧
     "TX": "糖心Vlog",
+    "LY": "乐播传媒",
+    "QX": "千禧传媒",
     **{k: "爱豆传媒" for k in ("ID", "IDG", "ID5")},
     **{k: "大象传媒" for k in ("DA", "DX", "DY")},
     "HLW": "葫芦影业",
@@ -86,7 +90,7 @@ DOMESTIC_PREFIX_BRANDS = {
 
 _DOMESTIC_PREFIX_ALT = "|".join(sorted(DOMESTIC_PREFIX_BRANDS.keys(), key=len, reverse=True))
 DOMESTIC_RE = re.compile(
-    rf"(?:^|[^A-Z0-9])({_DOMESTIC_PREFIX_ALT})[-_\s]?(\d{{2,5}}(?:-\d{{1,2}})?)(?:[^0-9A-Z]|$)",
+    rf"(?:^|[^A-Z0-9])({_DOMESTIC_PREFIX_ALT})[-_\s]?(\d{{2,5}}(?:[-_\s]?(?:EP|AV)\d{{1,3}}|-\d{{1,2}})?|\d{{1,2}}-EP\d{{1,3}})(?:[^0-9A-Z]|$)",
     re.IGNORECASE,
 )
 
@@ -249,8 +253,9 @@ def extract_number(text: str) -> Optional[Tuple[str, str]]:
     m = DOMESTIC_RE.search(cleaned)
     if m:
         prefix = m.group(1).upper()
-        digits = m.group(2)
-        return f"{prefix}-{digits}", "domestic"
+        digits = re.sub(r"[-_\s]+", "-", m.group(2).upper()).strip("-")
+        if not (prefix == "ID" and detect_crack_model(text)):
+            return f"{prefix}-{digits}", "domestic"
 
     # 1. FC2
     m = FC2_RE.search(cleaned)

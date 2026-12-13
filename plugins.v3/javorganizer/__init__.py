@@ -61,6 +61,7 @@ from .cloud115 import (
     is_junk_ad_file,
 )
 from .download_status import collect_download_status, qb_owned_paths, scan_completed_videos, verified_size
+from .dict_pack import TranslationDictPack
 from .ed2k import Ed2kLibrary, within
 from .file_filter import FILE_FILTER_DEFAULTS, FileFilter
 from .models import ActorInfo, JavMetadata, ParsedFile, SubtitleResult
@@ -88,10 +89,13 @@ if not isinstance(_RT, dict):
         "ck_alert_ts": 0.0,
     }
     setattr(sys, "_javorganizer_runtime_locks", _RT)
+_RT.setdefault("manual_stop", threading.Event())
+_RT.setdefault("manual_resume_timer", None)
 _POST_LOCK = _RT["post"]
 _U115_LOCK = _RT["u115"]
 _GLOBAL_SCAN_LOCK = _RT["scan_115"]
 _GLOBAL_LOCAL_SCAN_LOCK = _RT["scan_local"]
+_MANUAL_STOP_EVENT = _RT["manual_stop"]
 _U115_DIR_CACHE: Tuple[float, List[str]] = (0.0, [])
 
 
@@ -99,7 +103,7 @@ class JavOrganizer(_PluginBase):
     plugin_name = "JavOrganizer"
     plugin_desc = "qB / 本地目录 / 115 转存全入口自动化（支持本地存储与 115 网盘双目标）：番号识别、多源刮削、Gemini 中文翻译、封面裁切水印、4级字幕同步、自定义目录命名、115 批量离线、OneSTRM 与 Emby 联动。"
     plugin_icon = "https://raw.githubusercontent.com/Sunytshine/MoviePilot-Plugins/main/plugins.v3/javorganizer/icon.png"
-    plugin_version = "1.3.2"
+    plugin_version = "1.4.0"
     plugin_author = "wei9527633 / Sunytshine"
     author_url = "https://github.com/wei9527633"
     plugin_config_prefix = "javorganizer_"
@@ -118,6 +122,7 @@ class JavOrganizer(_PluginBase):
         self._data_dir = Path("/config/plugins/JavOrganizer")
         self._history_db = self._data_dir / "history.db"
         self._scraper: Optional[ScraperEngine] = None
+        self._dict_pack: Optional[TranslationDictPack] = None
         self._translator: Optional[Translator] = None
         self._sub_finder: Optional[SubtitleFinder] = None
         self._watcher: Optional[Cloud115Watcher] = None
@@ -131,6 +136,9 @@ class JavOrganizer(_PluginBase):
         self._rescue_exec_lock = threading.Lock()
         self._stranded_rescue_lock = threading.Lock()
         self._manual_rescrape_lock = threading.Lock()
+        self._dict_pack_lock = threading.Lock()
+        self._pending_upload_lock = threading.RLock()
+        self._manual_rescrape_status: Dict[str, Any] = {"running": False, "state": "idle"}
         self._batch_retranslate_lock = threading.Lock()
         self._batch_retranslate_status: Dict[str, Any] = {"running": False}
         self._rescue_inflight: set[str] = set()
@@ -170,7 +178,9 @@ class JavOrganizer(_PluginBase):
 
         use_mp_proxy = bool(cfg.get("use_mp_proxy", True))
         proxy = str(cfg.get("proxy", "") or "").strip()
-        sources_raw = cfg.get("sources") or ["theporndb", "r18dev", "dmm", "javbus", "javdb", "avbase", "mgstage", "fc2"]
+        sources_raw = cfg.get("sources") if "sources" in cfg else ["r18dev", "dmm", "javbus", "javdb", "avbase", "mgstage", "jav321", "javmenu", "javgg", "fc2", "madou"]
+        if sources_raw is None:
+            sources_raw = []
         if isinstance(sources_raw, str):
             sources_raw = [s.strip() for s in sources_raw.split(",") if s.strip()]
 
@@ -183,6 +193,13 @@ class JavOrganizer(_PluginBase):
             theporndb_fallback=bool(cfg.get("theporndb_fallback", True)),
             fc2_official_fallback=bool(cfg.get("fc2_official_fallback", True)),
             enabled_sources=list(sources_raw),
+        )
+        self._dict_pack = TranslationDictPack(
+            cache_dir=self._data_dir / "translations",
+            enabled=bool(cfg.get("dict_pack_enabled", False)),
+            base_url=str(cfg.get("dict_pack_url", "") or "").strip(),
+            proxy=proxy or None,
+            use_mp_proxy=use_mp_proxy,
         )
         self._translator = Translator(
             provider=str(cfg.get("ai_provider", "gemini") or "gemini"),
@@ -216,6 +233,28 @@ class JavOrganizer(_PluginBase):
                 f"JavOrganizer 已启用 | 目标存储={self._target_storage()} | 默认目标目录={self._default_target_root()} | "
                 f"AI={self._translator.provider}:{self._translator.model}"
             )
+            if bool(cfg.get("dict_pack_sync_now", False)):
+                cfg["dict_pack_sync_now"] = False
+                self._config = cfg
+                self.update_config(cfg)
+                threading.Thread(target=self.run_sync_dict_pack, kwargs={"force": True}, daemon=True).start()
+            elif self._dict_pack and self._dict_pack.enabled and not self._dict_pack.is_ready():
+                threading.Thread(target=self.run_sync_dict_pack, kwargs={"force": False}, daemon=True).start()
+
+            if bool(cfg.get("manual_rescrape_stop_now", False)):
+                cfg["manual_rescrape_stop_now"] = False
+                _MANUAL_STOP_EVENT.set()
+                self._save_manual_status(running=False, state="stopping", stop_reason="用户手动停止")
+            if bool(cfg.get("manual_rescrape_resume_now", False)):
+                cfg["manual_rescrape_resume_now"] = False
+                threading.Thread(target=self.run_resume_manual_rescrape, daemon=True).start()
+            if bool(cfg.get("manual_retry_pending_uploads", False)):
+                cfg["manual_retry_pending_uploads"] = False
+                threading.Thread(target=self.run_retry_pending_115_uploads, daemon=True).start()
+            self._config = cfg
+            self.update_config(cfg)
+            self._restore_manual_resume_timer()
+
             if bool(cfg.get("local_watch_run_once", False)):
                 cfg["local_watch_run_once"] = False
                 self._config = cfg
@@ -243,6 +282,7 @@ class JavOrganizer(_PluginBase):
                             "refresh_artwork": refresh_art,
                             "sync_emby": sync_emby,
                             "force_scrape": True,
+                            "fill_missing": bool(cfg.get("manual_rescrape_fill_missing", False)),
                         },
                         daemon=True,
                     ).start()
@@ -529,6 +569,27 @@ class JavOrganizer(_PluginBase):
                 "summary": "115 批量离线任务管理（查询状态/导入/启动/暂停/重置）",
                 "description": "支持 action=status|start|pause|reset|import；支持 ed2k/磁力去重与分批防风控调度",
             },
+            {
+                "path": "/manual_status",
+                "endpoint": self.api_manual_status,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "查看、停止或恢复手动重刮任务",
+            },
+            {
+                "path": "/retry_pending_115_uploads",
+                "endpoint": self.api_retry_pending_115_uploads,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试待补传的 115 元数据目录",
+            },
+            {
+                "path": "/dict_pack",
+                "endpoint": self.api_dict_pack,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "离线翻译词典状态与同步",
+            },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -594,6 +655,16 @@ class JavOrganizer(_PluginBase):
                     "trigger": IntervalTrigger(minutes=2),
                     "func": self.run_stranded_rescue,
                     "kwargs": {},
+                }
+            )
+        if bool(self._config.get("dict_pack_enabled", False)) and bool(self._config.get("dict_pack_auto_update", True)):
+            services.append(
+                {
+                    "id": "JavOrganizerDictPackUpdate",
+                    "name": "离线翻译词典包定时更新",
+                    "trigger": IntervalTrigger(hours=24),
+                    "func": self.run_sync_dict_pack,
+                    "kwargs": {"force": False},
                 }
             )
         return services
@@ -820,6 +891,19 @@ class JavOrganizer(_PluginBase):
                 meta.plot_zh = to_simplified(meta.plot)
             self._scraper.save_cache(meta)
             return meta
+
+        dict_pack = getattr(self, "_dict_pack", None)
+        if dict_pack and dict_pack.enabled:
+            try:
+                dict_pack.apply_to_metadata(meta)
+                if not meta.title_zh or re.search(r"[\u3040-\u30ff]", meta.title_zh):
+                    for candidate in (meta.original_title, meta.title, meta.title_zh):
+                        translated = dict_pack.lookup_title(candidate or "")
+                        if translated:
+                            meta.title_zh = translated
+                            break
+            except Exception as exc:
+                logger.warning(f"[JavOrganizer] 离线翻译词典查询失败，继续使用现有翻译流程: {exc}")
 
         import re as _re
         has_kana = bool(_re.search(r"[\u3040-\u30ff]", meta.title_zh or ""))
@@ -1490,11 +1574,10 @@ class JavOrganizer(_PluginBase):
                     with _U115_LOCK:
                         for idx, gf in enumerate(generated_files):
                             if idx > 0:
-                                time.sleep(0.3)
-                            try:
-                                storagechain.upload_file(target_diritem, gf, gf.name)
-                            except Exception as ue:
-                                logger.warn(f"[JavOrganizer] 上传 {gf.name} 到 115 失败: {ue}")
+                                delay = max(0.0, float(self._config.get("upload_115_file_delay", 0) or 0))
+                                if delay > 0:
+                                    time.sleep(delay)
+                            self._upload_115_file(storagechain, target_diritem, gf, parsed.number)
                     if entry_type == "qB整理":
                         logger.info(f"[JavOrganizer] 115 配套文件上传结束 ({parsed.number}): "
                                     f"{len(generated_files)} 项，{time.monotonic() - meta_upload_start:.1f} 秒")
@@ -1856,7 +1939,14 @@ class JavOrganizer(_PluginBase):
     @staticmethod
     def _relocate_115(operator, item: FileItem, folder: str, name: str) -> bool:
         if PurePosixPath(item.path).parent != PurePosixPath(folder):
-            return operator.move(item, Path(folder), name)
+            moved = operator.move(item, Path(folder), name)
+            try:
+                confirmed = operator.get_item_strict(Path(folder) / name)
+                if confirmed and confirmed.type == "file" and (not item.size or confirmed.size == item.size):
+                    return True
+            except Exception as exc:
+                logger.warning(f"[JavOrganizer] 115 跨目录移动后二次确认失败: {exc}")
+            return bool(moved)
         if PurePosixPath(item.path).name == name:
             return True
         try:
@@ -2046,6 +2136,9 @@ class JavOrganizer(_PluginBase):
     def run_cloud115_watch(self, force: bool = False) -> Dict[str, Any]:
         if not self._enabled or not self._watcher or self._target_storage() != "u115":
             return {"skipped": True, "reason": "disabled"}
+        cooldown_until = float(_RT.get("cloud115_cooldown_until", 0) or 0)
+        if not force and cooldown_until > time.time():
+            return {"skipped": True, "reason": "risk_cooldown", "remaining": int(cooldown_until - time.time())}
         scan_lock = getattr(self, "_scan_lock", _GLOBAL_SCAN_LOCK)
         if not scan_lock.acquire(blocking=False):
             return {"skipped": True, "reason": "already_running"}
@@ -2085,6 +2178,7 @@ class JavOrganizer(_PluginBase):
             summary["scanned"] = len(candidates)
             mode = str(self._config.get("cloud115_mode", "move") or "move").lower()
             clean_empty = bool(self._config.get("cloud115_clean_empty", True))
+            consecutive_115_failures = 0
 
             def _iter_prepared_candidates():
                 if len(candidates) <= 1:
@@ -2139,13 +2233,26 @@ class JavOrganizer(_PluginBase):
                         dest_dir_item = Cloud115Watcher.ensure_u115_folder(storagechain, folder_abs)
                         if not dest_dir_item:
                             summary["errors"] += 1
+                            consecutive_115_failures += 1
+                            cooldown = self._detect_115_risk_cooldown(u115_oper)
+                            if cooldown > 0 or consecutive_115_failures >= 3:
+                                summary["stopped"] = "115 风控冷却" if cooldown > 0 else "连续 3 次 115 操作失败"
+                                _RT["cloud115_cooldown_until"] = time.time() + max(cooldown, 1800) + 1800
+                                logger.warning(f"[JavOrganizer] 115 转存监控已熔断: {summary['stopped']}")
+                                break
                             continue
 
-                        ok = (
-                            u115_oper.copy(video_item, Path(folder_abs), dest_name)
-                            if mode == "copy"
-                            else u115_oper.move(video_item, Path(folder_abs), dest_name)
-                        )
+                        move_error = ""
+                        try:
+                            ok = (
+                                u115_oper.copy(video_item, Path(folder_abs), dest_name)
+                                if mode == "copy"
+                                else u115_oper.move(video_item, Path(folder_abs), dest_name)
+                            )
+                        except Exception as exc:
+                            ok = False
+                            move_error = str(exc)
+                            logger.warning(f"[JavOrganizer] 115 转存移动失败 ({video_item.path}): {exc}")
                         if not ok and mode != "copy":
                             if storagechain.get_item(FileItem(storage="u115", path=video_item.path)) is None:
                                 moved_fallback = f"{folder_abs}/{video_item.name}"
@@ -2154,7 +2261,15 @@ class JavOrganizer(_PluginBase):
                                 ok = True
                         if not ok:
                             summary["errors"] += 1
+                            consecutive_115_failures += 1
+                            cooldown = self._detect_115_risk_cooldown(u115_oper, move_error)
+                            if cooldown > 0 or consecutive_115_failures >= 3:
+                                summary["stopped"] = "115 风控冷却" if cooldown > 0 else "连续 3 次 115 操作失败"
+                                _RT["cloud115_cooldown_until"] = time.time() + max(cooldown, 1800) + 1800
+                                logger.warning(f"[JavOrganizer] 115 转存监控已熔断: {summary['stopped']}")
+                                break
                             continue
+                        consecutive_115_failures = 0
 
                         # Also move/copy sibling subtitles in 115 folder
                         moved_subs: List[FileItem] = []
@@ -3501,8 +3616,16 @@ class JavOrganizer(_PluginBase):
         old_title = meta.display_title
         src_title = meta.original_title or meta.title
         if parsed.category != "domestic":
+            if self._dict_pack and self._dict_pack.enabled:
+                self._dict_pack.apply_to_metadata(meta)
+                for candidate in (meta.original_title, meta.title, meta.title_zh):
+                    translated = self._dict_pack.lookup_title(candidate or "")
+                    if translated:
+                        meta.title_zh = translated
+                        break
             if src_title:
-                meta.title_zh = self._translator.translate_text(src_title, kind="title") or meta.title_zh
+                if not meta.title_zh or re.search(r"[\u3040-\u30ff]", meta.title_zh):
+                    meta.title_zh = self._translator.translate_text(src_title, kind="title") or meta.title_zh
             if getattr(self._translator, "plot_translate_mode", "follow_ai") == "off":
                 meta.plot_zh = ""
             elif meta.plot:
@@ -3550,7 +3673,7 @@ class JavOrganizer(_PluginBase):
                                 u115_oper.delete(existing[gf.name])
                             except Exception:
                                 pass
-                        sc.upload_file(dir_item, gf, gf.name)
+                        self._upload_115_file(sc, dir_item, gf, parsed.number)
 
             if bool(self._config.get("mirror_local_media", True)) and folder_clean.startswith("/媒体库"):
                 local_dir = Path(folder_clean)
@@ -3590,6 +3713,179 @@ class JavOrganizer(_PluginBase):
             **actors_sync,
         }
 
+    def _json_state_read(self, name: str, default: Any) -> Any:
+        path = self._data_dir / name
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value
+        except Exception:
+            return default
+
+    def _json_state_write(self, name: str, value: Any) -> None:
+        path = self._data_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _save_manual_status(self, **changes: Any) -> Dict[str, Any]:
+        status = dict(getattr(self, "_manual_rescrape_status", {}) or {})
+        status.update(changes)
+        status["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._manual_rescrape_status = status
+        try:
+            self._json_state_write("manual_rescrape_status.json", status)
+        except Exception as exc:
+            logger.warning(f"[JavOrganizer] 保存手动任务状态失败: {exc}")
+        return status
+
+    def _load_manual_status(self) -> Dict[str, Any]:
+        memory = dict(getattr(self, "_manual_rescrape_status", {}) or {})
+        disk = self._json_state_read("manual_rescrape_status.json", {})
+        if not isinstance(disk, dict):
+            return memory
+        return disk if str(disk.get("updated_at", "")) >= str(memory.get("updated_at", "")) else memory
+
+    def _get_pending_115_uploads(self) -> List[Dict[str, Any]]:
+        rows = self._json_state_read("pending_115_uploads.json", [])
+        return [row for row in rows if isinstance(row, dict) and row.get("folder")] if isinstance(rows, list) else []
+
+    def _record_pending_115_upload(self, folder: str, number: str, error: str = "") -> None:
+        with self._pending_upload_lock:
+            rows = self._get_pending_115_uploads()
+            key = folder.rstrip("/")
+            row = next((item for item in rows if str(item.get("folder", "")).rstrip("/") == key), None)
+            payload = {
+                "folder": key,
+                "number": str(number or "").upper(),
+                "error": str(error or "")[:500],
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if row is None:
+                rows.append(payload)
+            else:
+                row.update(payload)
+            self._json_state_write("pending_115_uploads.json", rows)
+
+    def _remove_pending_115_upload(self, folder: str) -> None:
+        with self._pending_upload_lock:
+            key = folder.rstrip("/")
+            rows = [row for row in self._get_pending_115_uploads() if str(row.get("folder", "")).rstrip("/") != key]
+            self._json_state_write("pending_115_uploads.json", rows)
+
+    def _upload_115_file(self, storagechain: StorageChain, dir_item: FileItem, local_file: Path, number: str = "") -> bool:
+        folder = "/" + str(dir_item.path or "").strip("/")
+        target = f"{folder.rstrip('/')}/{local_file.name}"
+        try:
+            uploaded = storagechain.upload_file(dir_item, local_file, local_file.name)
+            if uploaded or storagechain.get_item(FileItem(storage="u115", path=target)):
+                return True
+            error = "上传返回空且目标文件不存在"
+        except Exception as exc:
+            error = str(exc)
+        self._last_115_upload_error = error
+        logger.warning(f"[JavOrganizer] 上传 {local_file.name} 到 115 失败: {error}")
+        self._record_pending_115_upload(folder, number, error)
+        return False
+
+    @staticmethod
+    def _risk_error_text(value: Any) -> bool:
+        text_value = str(value or "").lower()
+        return any(word in text_value for word in ("风控", "cooldown", "too many", "频繁", "403", "risk control"))
+
+    def _detect_115_risk_cooldown(self, u115_oper: Any = None, error: Any = None) -> int:
+        now = time.time()
+        if u115_oper is not None:
+            for attr in ("_cooldown_until", "cooldown_until", "risk_until", "_risk_until", "block_until"):
+                value = getattr(u115_oper, attr, None)
+                if isinstance(value, (int, float)) and value > now:
+                    return max(1, int(value - now))
+        return 1800 if self._risk_error_text(error) else 0
+
+    def _get_manual_resume_info(self) -> Dict[str, Any]:
+        value = self._json_state_read("manual_rescrape_resume.json", {})
+        return value if isinstance(value, dict) else {}
+
+    def _clear_manual_resume_info(self) -> None:
+        timer = _RT.get("manual_resume_timer")
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        _RT["manual_resume_timer"] = None
+        try:
+            (self._data_dir / "manual_rescrape_resume.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _schedule_manual_resume(self, info: Dict[str, Any]) -> None:
+        if not bool(self._config.get("manual_auto_resume_115", True)):
+            return
+        resume_after = float(info.get("resume_after", 0) or 0)
+        wait_seconds = max(1.0, resume_after - time.time())
+        old_timer = _RT.get("manual_resume_timer")
+        if old_timer is not None:
+            try:
+                old_timer.cancel()
+            except Exception:
+                pass
+        timer = threading.Timer(wait_seconds, self.run_resume_manual_rescrape, kwargs={"auto_triggered": True})
+        timer.daemon = True
+        timer.start()
+        _RT["manual_resume_timer"] = timer
+
+    def _restore_manual_resume_timer(self) -> None:
+        info = self._get_manual_resume_info()
+        if info.get("remaining_paths") and info.get("resume_after"):
+            self._schedule_manual_resume(info)
+
+    def run_resume_manual_rescrape(self, auto_triggered: bool = False) -> Dict[str, Any]:
+        info = self._get_manual_resume_info()
+        remaining = [str(path).strip() for path in (info.get("remaining_paths") or []) if str(path).strip()]
+        if not remaining:
+            return {"success": False, "message": "暂无可恢复的中断任务"}
+        if self._load_manual_status().get("running"):
+            return {"success": False, "message": "已有手动任务正在运行"}
+        kwargs = dict(info.get("kwargs") or {})
+        logger.info(f"[JavOrganizer] {'自动' if auto_triggered else '手动'}恢复中断任务，剩余 {len(remaining)} 个文件")
+        return self.run_manual_rescrape_dirs("\n".join(remaining), **kwargs)
+
+    def run_retry_pending_115_uploads(self) -> Dict[str, Any]:
+        rows = self._get_pending_115_uploads()
+        if not rows:
+            return {"success": True, "total": 0, "ok": 0, "message": "没有待补传目录"}
+        ok = 0
+        failed = 0
+        for row in rows:
+            if _MANUAL_STOP_EVENT.is_set():
+                break
+            result = self.run_manual_rescrape_dirs(
+                str(row.get("folder") or ""),
+                override_number=str(row.get("number") or ""),
+                refresh_artwork=True,
+                sync_emby=False,
+                force_scrape=False,
+                fill_missing=False,
+            )
+            if result.get("success") and int(result.get("ok", 0) or 0) > 0:
+                self._remove_pending_115_upload(str(row.get("folder") or ""))
+                ok += 1
+            else:
+                failed += 1
+        return {"success": failed == 0, "total": len(rows), "ok": ok, "failed": failed}
+
+    def run_sync_dict_pack(self, force: bool = False) -> Dict[str, Any]:
+        if not self._dict_pack:
+            return {"ok": False, "error": "离线词典包未初始化"}
+        with self._dict_pack_lock:
+            result = self._dict_pack.sync(force=bool(force))
+        if result.get("ok"):
+            logger.info(f"[JavOrganizer] 离线翻译词典同步完成: {result.get('version') or '未知版本'}")
+        else:
+            logger.warning(f"[JavOrganizer] 离线翻译词典同步失败: {result.get('error')}")
+        return result
+
     def run_manual_rescrape_dirs(
         self,
         dirs_text: str,
@@ -3597,6 +3893,7 @@ class JavOrganizer(_PluginBase):
         refresh_artwork: bool = True,
         sync_emby: bool = True,
         force_scrape: bool = True,
+        fill_missing: bool = False,
     ) -> Dict[str, Any]:
         """Manually re-identify/re-scrape specified local or 115 video directories, write NFO/artwork, and sync Emby."""
         if not self._scraper or not self._translator:
@@ -3608,6 +3905,8 @@ class JavOrganizer(_PluginBase):
 
         results: List[Dict[str, Any]] = []
         with self._manual_rescrape_lock:
+            _MANUAL_STOP_EVENT.clear()
+            self._save_manual_status(running=True, state="running", done=0, total=0, current="", stop_reason="")
             sc: Optional[StorageChain] = None
             targets: List[Tuple[str, Optional[FileItem], FileItem, bool]] = []
             default_local = self._target_storage() == "local"
@@ -3696,10 +3995,19 @@ class JavOrganizer(_PluginBase):
 
             override_clean = override_number.strip().upper()
             apply_override = bool(override_clean and len(targets) == 1)
+            self._save_manual_status(total=len(targets))
+            consecutive_115_failures = 0
+            stop_reason = ""
 
             for idx, (folder_clean, folder_diritem, video_item, is_local_target) in enumerate(targets):
+                if _MANUAL_STOP_EVENT.is_set():
+                    stop_reason = "用户手动停止"
+                    break
+                self._save_manual_status(done=len(results), current=video_item.name)
                 if idx > 0 and not is_local_target:
-                    time.sleep(0.5)
+                    if _MANUAL_STOP_EVENT.wait(0.5):
+                        stop_reason = "用户手动停止"
+                        break
                 parsed = parse_file(video_item.path, extra_context=PurePosixPath(folder_clean).name, file_filter=self._file_filter)
                 if apply_override:
                     ov = parse_file(f"{override_clean}.mp4")
@@ -3717,6 +4025,45 @@ class JavOrganizer(_PluginBase):
                     results.append({"dir": folder_clean, "file": video_item.name, "success": False, "reason": "unrecognized"})
                     continue
 
+                if fill_missing:
+                    names: List[str] = []
+                    if is_local_target:
+                        try:
+                            names = [item.name for item in Path(folder_clean).iterdir() if item.is_file()]
+                        except OSError:
+                            names = []
+                    elif folder_diritem and sc is not None:
+                        with _U115_LOCK:
+                            names = [str(item.name or "") for item in (sc.list_files(folder_diritem, recursion=False) or []) if item.type == "file"]
+                    current_stem = PurePosixPath(video_item.name).stem
+                    current_number = parsed.number.upper()
+                    has_nfo = False
+                    has_poster = False
+                    for name in names:
+                        lower = name.lower()
+                        candidate_stem = ""
+                        if lower.endswith(".nfo"):
+                            candidate_stem = name[:-4]
+                            kind = "nfo"
+                        else:
+                            match = re.match(r"^(.+)-poster\.(?:jpg|jpeg|png)$", name, re.I)
+                            if not match:
+                                continue
+                            candidate_stem = match.group(1)
+                            kind = "poster"
+                        same_video = candidate_stem == current_stem
+                        same_number = False
+                        if current_number and not same_video:
+                            parsed_candidate = parse_file(candidate_stem + ".mp4", file_filter=self._file_filter)
+                            same_number = bool(parsed_candidate and parsed_candidate.number.upper() == current_number)
+                        if same_video or same_number:
+                            has_nfo = has_nfo or kind == "nfo"
+                            has_poster = has_poster or kind == "poster"
+                    if has_nfo and has_poster:
+                        results.append({"dir": folder_clean, "number": parsed.number, "success": True, "skipped": True, "reason": "metadata_complete"})
+                        self._save_manual_status(done=len(results), current=video_item.name)
+                        continue
+
                 meta = self._scraper.scrape(parsed, force_refresh=force_scrape)
                 if not meta or meta.source == "local":
                     msg = f"未匹配到在线元数据 ({parsed.number})"
@@ -3732,8 +4079,16 @@ class JavOrganizer(_PluginBase):
                     if meta.plot and not meta.plot_zh:
                         meta.plot_zh = to_simplified(meta.plot)
                 else:
+                    if self._dict_pack and self._dict_pack.enabled:
+                        self._dict_pack.apply_to_metadata(meta)
+                        for candidate in (meta.original_title, meta.title, meta.title_zh):
+                            translated = self._dict_pack.lookup_title(candidate or "")
+                            if translated:
+                                meta.title_zh = translated
+                                break
                     if src_title:
-                        meta.title_zh = self._translator.translate_text(src_title, kind="title") or meta.title_zh
+                        if not meta.title_zh or re.search(r"[\u3040-\u30ff]", meta.title_zh):
+                            meta.title_zh = self._translator.translate_text(src_title, kind="title") or meta.title_zh
                     if getattr(self._translator, "plot_translate_mode", "follow_ai") == "off":
                         meta.plot_zh = ""
                     elif meta.plot:
@@ -3779,13 +4134,44 @@ class JavOrganizer(_PluginBase):
                         with _U115_LOCK:
                             u115_oper = Cloud115Watcher.get_u115_oper(sc)
                             existing = {it.name: it for it in (sc.list_files(folder_diritem, recursion=False) or [])}
+                            upload_failed = False
+                            last_upload_error = ""
                             for gf in files_to_upload:
                                 if gf.name in existing and u115_oper:
                                     try:
                                         u115_oper.delete(existing[gf.name])
                                     except Exception:
                                         pass
-                                sc.upload_file(folder_diritem, gf, gf.name)
+                                if not self._upload_115_file(sc, folder_diritem, gf, parsed.number):
+                                    upload_failed = True
+                                    last_upload_error = f"上传 {gf.name} 失败"
+                            if upload_failed:
+                                consecutive_115_failures += 1
+                                cooldown = self._detect_115_risk_cooldown(u115_oper, getattr(self, "_last_115_upload_error", last_upload_error))
+                                results.append({"dir": folder_clean, "number": parsed.number, "success": False, "reason": "upload_failed"})
+                                if cooldown > 0 or consecutive_115_failures >= 3:
+                                    stop_reason = "115 风控冷却" if cooldown > 0 else "连续 3 个目录上传失败"
+                                    remaining = [target[2].path for target in targets[idx:]]
+                                    resume_after = time.time() + max(cooldown, 1800) + 1800
+                                    resume_info = {
+                                        "remaining_paths": remaining,
+                                        "resume_after": resume_after,
+                                        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        "kwargs": {
+                                            "override_number": "",
+                                            "refresh_artwork": refresh_artwork,
+                                            "sync_emby": sync_emby,
+                                            "force_scrape": False,
+                                            "fill_missing": fill_missing,
+                                        },
+                                    }
+                                    self._json_state_write("manual_rescrape_resume.json", resume_info)
+                                    self._schedule_manual_resume(resume_info)
+                                    logger.warning(f"[JavOrganizer] {stop_reason}，已保存剩余 {len(remaining)} 个文件的断点")
+                                    break
+                                continue
+                            consecutive_115_failures = 0
+                            self._remove_pending_115_upload(folder_clean)
 
                         if bool(self._config.get("mirror_local_media", True)) and folder_clean.startswith("/媒体库"):
                             local_dir = Path(folder_clean)
@@ -3826,9 +4212,23 @@ class JavOrganizer(_PluginBase):
                         "sources_used": meta.sources_used,
                     }
                 )
+                self._save_manual_status(done=len(results), current=video_item.name)
 
         ok_count = sum(1 for r in results if r.get("success"))
-        return {"success": ok_count > 0 or len(results) == 0, "total": len(results), "ok": ok_count, "items": results}
+        if not stop_reason:
+            self._clear_manual_resume_info()
+        final_state = "interrupted" if stop_reason else "completed"
+        self._save_manual_status(
+            running=False,
+            state=final_state,
+            done=len(results),
+            total=max(len(results), len(targets)),
+            current="",
+            stop_reason=stop_reason,
+            ok=ok_count,
+            failed=sum(1 for row in results if not row.get("success")),
+        )
+        return {"success": not stop_reason and (ok_count > 0 or len(results) == 0), "total": len(results), "ok": ok_count, "stop_reason": stop_reason, "items": results}
 
     def api_manual_rescrape(
         self,
@@ -3837,6 +4237,7 @@ class JavOrganizer(_PluginBase):
         refresh_artwork: bool = True,
         sync_emby: bool = True,
         force_scrape: bool = True,
+        fill_missing: bool = False,
         sync: bool = False,
     ):
         target_dirs = (dir_path or "").strip() or str(self._config.get("manual_rescrape_dir", "") or "").strip()
@@ -3850,6 +4251,7 @@ class JavOrganizer(_PluginBase):
                 refresh_artwork=refresh_artwork,
                 sync_emby=sync_emby,
                 force_scrape=force_scrape,
+                fill_missing=fill_missing,
             )
         threading.Thread(
             target=self.run_manual_rescrape_dirs,
@@ -3859,10 +4261,50 @@ class JavOrganizer(_PluginBase):
                 "refresh_artwork": refresh_artwork,
                 "sync_emby": sync_emby,
                 "force_scrape": force_scrape,
+                "fill_missing": fill_missing,
             },
             daemon=True,
         ).start()
         return {"success": True, "async": True, "message": f"已启动后台手动重刮任务（共 {len(lines)} 个目录）"}
+
+    def api_manual_status(self, action: str = "status") -> Dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        if act == "stop":
+            _MANUAL_STOP_EVENT.set()
+            return {"success": True, "message": "已发送安全停止信号", "status": self._load_manual_status()}
+        if act == "resume":
+            threading.Thread(target=self.run_resume_manual_rescrape, daemon=True).start()
+            return {"success": True, "message": "已启动断点恢复", "status": self._load_manual_status()}
+        return {
+            "success": True,
+            "status": self._load_manual_status(),
+            "resume": self._get_manual_resume_info(),
+            "pending_uploads": self._get_pending_115_uploads(),
+        }
+
+    def api_retry_pending_115_uploads(self) -> Dict[str, Any]:
+        if self._load_manual_status().get("running"):
+            return {"success": False, "message": "当前已有手动任务正在运行"}
+        threading.Thread(target=self.run_retry_pending_115_uploads, daemon=True).start()
+        return {"success": True, "message": f"已开始补传 {len(self._get_pending_115_uploads())} 个目录"}
+
+    def api_dict_pack(self, action: str = "status", force: bool = False, kind: str = "title", q: str = "") -> Dict[str, Any]:
+        if not self._dict_pack:
+            return {"ok": False, "error": "离线词典包未初始化"}
+        act = str(action or "status").strip().lower()
+        if act == "sync":
+            return self.run_sync_dict_pack(force=bool(force))
+        if act == "lookup":
+            lookups = {
+                "title": self._dict_pack.lookup_title,
+                "actress": self._dict_pack.lookup_actress,
+                "category": self._dict_pack.lookup_category,
+                "maker": self._dict_pack.lookup_maker,
+                "label": self._dict_pack.lookup_label,
+            }
+            fn = lookups.get(str(kind or "title").lower(), self._dict_pack.lookup_title)
+            return {"ok": True, "kind": kind, "query": q, "value": fn(q)}
+        return {"ok": True, "status": self._dict_pack.get_status()}
 
     def run_batch_retranslate(
         self,
@@ -4000,7 +4442,7 @@ class JavOrganizer(_PluginBase):
                                         u115_oper.delete(existing[nfo_path.name])
                                     except Exception:
                                         pass
-                                sc.upload_file(dir_item, nfo_path, nfo_path.name)
+                                self._upload_115_file(sc, dir_item, nfo_path, u_num)
 
                 try:
                     with sqlite3.connect(self._history_db) as conn:
@@ -4325,9 +4767,9 @@ class JavOrganizer(_PluginBase):
             ("cloud115_tab", "115 网盘", "mdi-cloud-outline"),
             ("scrape_ai_tab", "刮削与翻译", "mdi-translate"),
             ("artwork_sub_tab", "封面与字幕", "mdi-image-multiple-outline"),
+            ("tools_tab", "手动工具", "mdi-wrench-outline"),
             ("external_tab", "外部联动", "mdi-connection"),
             ("mteam_tab", "馒头与清理", "mdi-download-box-outline"),
-            ("tools_tab", "手动工具", "mdi-wrench-outline"),
         ]
 
         preview_cards = [
@@ -4603,10 +5045,53 @@ class JavOrganizer(_PluginBase):
                 _field("VTextField", "javdb_cookie", "JavDB Cookie（可选）", md=12, type="password", autocomplete="new-password", placeholder="仅需登录才可见的条目使用"),
             ),
             _row(
+                _field(
+                    "VSelect",
+                    "sources",
+                    "常规刮削数据源",
+                    md=12,
+                    multiple=True,
+                    chips=True,
+                    closableChips=True,
+                    items=[
+                        {"title": "R18.dev", "value": "r18dev"},
+                        {"title": "DMM / FANZA", "value": "dmm"},
+                        {"title": "JavBus", "value": "javbus"},
+                        {"title": "JavDB", "value": "javdb"},
+                        {"title": "AVBase", "value": "avbase"},
+                        {"title": "MGStage", "value": "mgstage"},
+                        {"title": "Jav321", "value": "jav321"},
+                        {"title": "JavMenu", "value": "javmenu"},
+                        {"title": "JavGG", "value": "javgg"},
+                        {"title": "FC2PPVDB", "value": "fc2"},
+                        {"title": "麻豆/国产", "value": "madou"},
+                    ],
+                    hint="Jav321、JavMenu、JavGG 位于后置顺序，仅在前序来源信息不足时调用",
+                    persistentHint=True,
+                ),
+            ),
+            _row(
                 _switch("theporndb_fallback", "启用 ThePornDB 备用刮削", md=6),
                 _switch("fc2_official_fallback", "启用 FC2 官方备用刮削", md=6),
             ),
             _row(_field("VTextField", "theporndb_api_key", "ThePornDB API Key（可选）", md=12, type="password", autocomplete="new-password", hint="普通刮削源全部失败时尝试；留空跳过 ThePornDB", persistentHint=True)),
+            {"component": "VDivider", "props": {"class": "my-4"}},
+            _row(
+                _switch("dict_pack_enabled", "启用离线翻译词典包", md=4),
+                _switch("dict_pack_auto_update", "每 24 小时检查词典更新", md=4),
+                _switch("dict_pack_sync_now", "保存后立即同步词典", md=4),
+            ),
+            _row(
+                _field(
+                    "VTextField",
+                    "dict_pack_url",
+                    "词典包源地址（可选）",
+                    md=12,
+                    placeholder="https://raw.githubusercontent.com/Kongmei-ovo/JavHub-Release/translations",
+                    hint="默认使用 JavHub translations 数据；下载失败时自动继续使用现有 AI 翻译",
+                    persistentHint=True,
+                ),
+            ),
         ]
 
         artwork_sub_tab_panel = [
@@ -4783,6 +5268,18 @@ class JavOrganizer(_PluginBase):
                                 _switch("manual_rescrape_sync_emby", "同步刷新 Emby 与头像", md=4),
                                 _switch("manual_rescrape_run_once", "保存后立即执行手动重刮", md=4),
                             ),
+                            _row(
+                                _switch("manual_rescrape_fill_missing", "仅补缺：正确番号已有 NFO 和海报时跳过", md=6),
+                                _switch("manual_auto_resume_115", "115 风控冷却后自动续跑", md=6),
+                            ),
+                            _row(
+                                _switch("manual_rescrape_stop_now", "保存后安全停止当前手动任务", md=4),
+                                _switch("manual_rescrape_resume_now", "恢复上次中断的手动任务", md=4),
+                                _switch("manual_retry_pending_uploads", "补传 115 上传失败的目录", md=4),
+                            ),
+                            _row(
+                                _field("VTextField", "upload_115_file_delay", "115 配套文件上传间隔（秒）", md=6, type="number", hint="默认 0；遇到 OSS 403 时可设为 0.5～2", persistentHint=True),
+                            ),
                         ],
                     ),
                     (
@@ -4904,72 +5401,47 @@ class JavOrganizer(_PluginBase):
                 "component": "VForm",
                 "content": [
                     {
-                        "component": "VRow",
-                        "props": {"align": "start"},
+                        "component": "VCard",
+                        "props": {"variant": "outlined", "rounded": "lg", "class": "mb-3 px-2 py-1"},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "component": "VTabs",
+                                "props": {
+                                    "model": "_tabs",
+                                    "color": "primary",
+                                    "density": "compact",
+                                    "showArrows": True,
+                                    "alignTabs": "start",
+                                },
                                 "content": [
                                     {
-                                        "component": "VCard",
-                                        "props": {"variant": "outlined", "rounded": "lg", "class": "pa-3"},
-                                        "content": [
-                                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis font-weight-medium px-3 pb-2"}, "text": "设置导航"},
-                                            {
-                                                "component": "VTabs",
-                                                "props": {
-                                                    "model": "_tabs",
-                                                    "direction": "vertical",
-                                                    "color": "primary",
-                                                    "density": "comfortable",
-                                                    "hideSlider": True,
-                                                },
-                                                "content": [
-                                                    {
-                                                        "component": "VTab",
-                                                        "props": {
-                                                            "value": val,
-                                                            "prependIcon": icon,
-                                                            "rounded": "lg",
-                                                            "class": "justify-start mb-1 text-none",
-                                                            "style": "letter-spacing: normal;",
-                                                        },
-                                                        "text": title,
-                                                    }
-                                                    for val, title, icon in nav_tabs
-                                                ],
-                                            },
-                                        ],
+                                        "component": "VTab",
+                                        "props": {"value": val, "prependIcon": icon, "class": "text-none px-3"},
+                                        "text": title,
                                     }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 9},
-                                "content": [
-                                    {
-                                        "component": "VCard",
-                                        "props": {"variant": "outlined", "rounded": "lg", "class": "pa-3 pa-sm-5"},
-                                        "content": [
-                                            {
-                                                "component": "VWindow",
-                                                "props": {"model": "_tabs"},
-                                                "content": [
-                                                    {
-                                                        "component": "VWindowItem",
-                                                        "props": {"value": val},
-                                                        "content": tab_contents[val],
-                                                    }
-                                                    for val, _, _ in nav_tabs
-                                                ],
-                                            }
-                                        ],
-                                    }
+                                    for val, title, icon in nav_tabs
                                 ],
                             },
                         ],
-                    }
+                    },
+                    {
+                        "component": "VCard",
+                        "props": {"variant": "outlined", "rounded": "lg", "class": "pa-3 pa-sm-5"},
+                        "content": [
+                            {
+                                "component": "VWindow",
+                                "props": {"model": "_tabs"},
+                                "content": [
+                                    {
+                                        "component": "VWindowItem",
+                                        "props": {"value": val},
+                                        "content": tab_contents[val],
+                                    }
+                                    for val, _, _ in nav_tabs
+                                ],
+                            }
+                        ],
+                    },
                 ],
             }
         ], {
@@ -5016,10 +5488,15 @@ class JavOrganizer(_PluginBase):
             "ai_models_message": "保存 AI 设置后点击读取",
             "ai_api_key": "",
             "ai_base_url": "",
+            "sources": ["r18dev", "dmm", "javbus", "javdb", "avbase", "mgstage", "jav321", "javmenu", "javgg", "fc2", "madou"],
             "theporndb_api_key": "",
             "theporndb_fallback": True,
             "fc2_official_fallback": True,
             "plot_translate_mode": "follow_ai",
+            "dict_pack_enabled": False,
+            "dict_pack_url": "",
+            "dict_pack_auto_update": True,
+            "dict_pack_sync_now": False,
             "watermark_enabled": True,
             "watermark_style": "pill_row",
             "watermark_position": "top_left",
@@ -5055,6 +5532,12 @@ class JavOrganizer(_PluginBase):
             "manual_rescrape_refresh_artwork": True,
             "manual_rescrape_sync_emby": True,
             "manual_rescrape_run_once": False,
+            "manual_rescrape_fill_missing": False,
+            "manual_auto_resume_115": True,
+            "manual_rescrape_stop_now": False,
+            "manual_rescrape_resume_now": False,
+            "manual_retry_pending_uploads": False,
+            "upload_115_file_delay": 0,
             "batch_retranslate_since": "2026-12-01 19:30:00",
             "batch_retranslate_rescrape_missing": True,
             "batch_retranslate_upload_115": True,
@@ -5098,6 +5581,9 @@ class JavOrganizer(_PluginBase):
         if bo_mgr is None and hasattr(self, "_data_dir"):
             bo_mgr = self._build_batch_offline_manager()
         bo = bo_mgr.get_status() if bo_mgr is not None else {}
+        manual = self._load_manual_status()
+        pending_uploads = self._get_pending_115_uploads()
+        resume_info = self._get_manual_resume_info()
 
         def _stat_card(label: str, value: str, icon: str, color: str) -> dict:
             return {
@@ -5187,6 +5673,26 @@ class JavOrganizer(_PluginBase):
                 ],
             },
             self._download_status_card(),
+            {
+                "component": "VCard",
+                "props": {"variant": "outlined", "rounded": "lg", "class": "mb-3"},
+                "content": [
+                    {
+                        "component": "VCardText",
+                        "content": [
+                            {"component": "div", "props": {"class": "d-flex align-center ga-2 mb-2"}, "content": [
+                                {"component": "VIcon", "props": {"icon": "mdi-progress-wrench", "color": "primary"}},
+                                {"component": "span", "props": {"class": "font-weight-bold"}, "text": "手动重刮与 115 补传状态"},
+                            ]},
+                            {"component": "div", "props": {"class": "text-body-2"}, "text": (
+                                f"状态：{manual.get('state') or 'idle'} · 进度 {manual.get('done', 0)}/{manual.get('total', 0)}"
+                                f" · 待补传 {len(pending_uploads)} 个目录 · 可恢复 {len(resume_info.get('remaining_paths') or [])} 个文件"
+                            )},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1"}, "text": str(manual.get("stop_reason") or manual.get("current") or "空闲")},
+                        ],
+                    }
+                ],
+            },
             self._ed2k_page_card(),
         ]
 
@@ -5316,6 +5822,17 @@ class JavOrganizer(_PluginBase):
         return elements
 
     def stop_service(self):
+        _MANUAL_STOP_EVENT.set()
+        current = self._load_manual_status() if hasattr(self, "_data_dir") else {}
+        if current.get("running"):
+            self._save_manual_status(running=False, state="interrupted", stop_reason="插件重载或停止")
+        timer = _RT.get("manual_resume_timer")
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            _RT["manual_resume_timer"] = None
         bo_mgr = getattr(self, "_batch_offline", None)
         if bo_mgr is not None:
             try:

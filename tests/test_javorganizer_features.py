@@ -168,6 +168,41 @@ class Response:
 
 
 class FeatureTests(unittest.TestCase):
+    def test_wide_single_scene_cover_uses_center_crop(self):
+        source = ast.parse((PLUGIN / "artwork.py").read_text(encoding="utf8"))
+        function = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "crop_poster_from_cover")
+        scope = {"Image": types.SimpleNamespace(Image=object)}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "<crop test>", "exec"), scope)
+        class Cover:
+            size = (1920, 1080)
+            def crop(self, box):
+                return box
+            def copy(self):
+                return self
+        crop_box = scope["crop_poster_from_cover"](Cover())
+        self.assertEqual(crop_box, (595, 0, 1324, 1080))
+
+    def test_domestic_episode_numbers_and_new_prefixes(self):
+        cases = {
+            "RS-012 EP1.mp4": ("RS-012-EP1", "domestic"),
+            "HPP_030_AV2.mkv": ("HPP-030-AV2", "domestic"),
+            "RATW-001.mp4": ("RATW-001", "domestic"),
+            "MTVQ23-EP1.mp4": ("MTVQ-23-EP1", "domestic"),
+        }
+        for name, expected in cases.items():
+            parsed = parser.extract_number(name)
+            self.assertEqual(parsed, expected)
+
+    def test_new_scrapers_are_late_fallback_sources(self):
+        engine = engine_module.ScraperEngine.__new__(engine_module.ScraperEngine)
+        engine.enabled_sources = list(engine_module.DEFAULT_SOURCES)
+        self.assertEqual(
+            engine._route_sources("amateur")[:5],
+            ["jav321", "mgstage", "avbase", "javdb", "javmenu"],
+        )
+        japanese = models.JavMetadata(number="RS-012", title="テスト", source="javmenu", category="domestic")
+        self.assertTrue(engine_module._is_japanese_collision_for_domestic(japanese))
+
     def test_form_has_cloud_only_model_button_and_ngi_fields(self):
         source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
         tree = ast.parse(source)

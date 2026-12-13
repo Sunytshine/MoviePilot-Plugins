@@ -194,15 +194,16 @@ def download_image(url: str, proxy: Optional[str] = None, use_mp_proxy: bool = T
 def crop_poster_from_cover(cover: Image.Image) -> Image.Image:
     """
     Crop a standard 2:3 vertical poster from a landscape, square, or slightly-tall JAV cover:
-    - Landscape (w/h >= 1.35): right-side focus matching classic DVD jacket layout.
-    - Square / too-wide vertical (h/w < 1.40): center crop to 2:3 so Emby won't slice off corner badges.
+    - Classic DVD double-panel jacket (1.35 <= w/h < 1.62): right-side focus for the front cover.
+    - 16:9 single-scene/amateur covers (w/h >= 1.62) and square images: center crop.
     """
     w, h = cover.size
     if h >= w * 1.40:
         return cover.copy()
 
     target_w = min(w, max(1, int(h * 0.675)))
-    if w >= h * 1.35:
+    ratio = w / max(h, 1)
+    if 1.35 <= ratio < 1.62:
         left = max(0, w - target_w)
     else:
         left = max(0, (w - target_w) // 2)
